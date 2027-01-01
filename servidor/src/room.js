@@ -174,7 +174,7 @@ export class Room extends DurableObject {
         else if (!this.settle() && !changed && Date.now() - (this.told ?? 0) < 1900) return;
         return this.keepIf(changed), this.state();
       }
-      case "react": if (this.mayDo(me, "react")) this.all({ t: "react", user: me, e: clean(m.e, 8) }, ws); return;
+      case "react": if (this.mayDo(me, "react")) this.all({ t: "react", user: me, e: clean(m.e, 40) }, ws); return;
       case "leave":
         delete r.people[me];
         this.left(ws, me, true);
