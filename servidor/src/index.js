@@ -128,6 +128,8 @@ function titleOf(t) {
   return { id: text(t.id, 80, "Title"), type: text(t.type, 20, "Type"), name: text(t.name, 200, "Name"), poster: url(t.poster), background: url(t.background), year: typeof t.year === "string" ? t.year.slice(0, 20) : undefined };
 }
 
+const OWN_PARTS = ["eskyflix.plugin.js", "glass-layout.plugin.js", "glass-engine.plugin.js"];
+
 export class Hub extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -174,6 +176,8 @@ export class Hub extends DurableObject {
       for (const a of JSON.parse(handed)) if (!a.flags?.protected && !a.flags?.official) this.run("INSERT OR IGNORE INTO addons VALUES(?,?,1,?)", a.transportUrl, JSON.stringify(a), Date.now());
       this.run("DELETE FROM config WHERE key='addons'");
     }
+    // What eskyflix is made of is never a plugin: an older copy of it would take the place of the app's own.
+    this.run(`DELETE FROM plugins WHERE name IN (${OWN_PARTS.map((n) => `'${n}'`).join(",")})`);
     // Accounts used to start as everyone's friends. Those made after this moment, with nothing said between them yet, start over.
     if (!this.config("strangers")) {
       for (const u of this.all("SELECT id,created FROM users WHERE created>1798812000000")) for (const o of this.all("SELECT id FROM users WHERE created<?", u.created)) {
@@ -296,7 +300,8 @@ export class Hub extends DurableObject {
   person(u) { return { id: u.id, username: u.username, name: u.name, color: u.color, photo: u.photo, role: u.role }; }
   self(u) {
     const docs = Object.fromEntries(this.all("SELECT key,value,modified FROM docs WHERE user=? AND key NOT IN ('addons')", u.id).map((d) => [d.key, { value: JSON.parse(d.value), modified: d.modified }]));
-    return { ...this.person(u), pin: u.pin ? JSON.parse(u.pin) : null, hidden: Boolean(u.hidden), docs, modified: u.modified };
+    const standard = u.role === "admin" ? null : this.config("defaults");
+    return { ...this.person(u), pin: u.pin ? JSON.parse(u.pin) : null, hidden: Boolean(u.hidden), docs, modified: u.modified, ...(standard ? { standard: JSON.parse(standard) } : {}) };
   }
   /** The shape the app's core expects of an account. */
   coreUser(u) {
@@ -588,7 +593,7 @@ export class Hub extends DurableObject {
         this.run("UPDATE users SET pin=? WHERE id=?", pin && JSON.stringify({ salt: pin.salt, hash: pin.hash }), me.id);
       }
       if (hidden !== undefined) this.run("UPDATE users SET hidden=? WHERE id=?", hidden ? 1 : 0, me.id);
-      for (const [key, value] of Object.entries(docs ?? {})) if (["layout", "settings", "play", "subtitles"].includes(key)) this.put(me.id, key, value);
+      for (const [key, value] of Object.entries(docs ?? {})) if (["layout", "settings", "play", "subtitles", "defaults"].includes(key)) this.put(me.id, key, value);
       this.run("UPDATE users SET modified=? WHERE id=?", Date.now(), me.id);
       this.tell([me.id], { t: "sync", what: "me" }, me.token.slice(0, 16));
       if (name !== undefined || photo !== undefined || color !== undefined) this.tell(null, { t: "people" });
@@ -870,6 +875,15 @@ export class Hub extends DurableObject {
       }
       return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), tmdb: Boolean(this.config("tmdb")), discord: this.config("discord") };
     },
+    /** The owner's choices are what everybody starts with. Each app keeps what its own person changed. */
+    adminDefaults({ values }) {
+      need(values && typeof values === "object" && !Array.isArray(values) && Object.entries(values).every(([k, v]) => /^(lay|set|play|mpv|loc)\.[\w-]{1,60}$/.test(k) && ["string", "number", "boolean"].includes(typeof v) || v === null), "Those settings can't be read");
+      const data = JSON.stringify(values);
+      need(data.length < 5e4, "That's too big");
+      if (data === this.config("defaults")) return;
+      this.run("INSERT OR REPLACE INTO config VALUES('defaults',?)", data);
+      this.tell(null, { t: "sync", what: "me" });
+    },
     // Add-ons the owner has, or keeps turned off, and whether everyone gets them
     adminAddons() { return { addons: this.all("SELECT * FROM addons ORDER BY ts").map((r) => ({ url: r.url, addon: JSON.parse(r.data), everyone: r.everyone === null ? null : Boolean(r.everyone) })) }; },
     adminAddon({ addon, everyone }) {
@@ -888,6 +902,7 @@ export class Hub extends DurableObject {
     adminAddonForget({ url }) { this.run("DELETE FROM addons WHERE url=? AND COALESCE(everyone,0)=0", String(url ?? "")); },
     async adminPluginPush({ name, title, version, code: source, sig }) {
       need(/^[\w][\w .()\[\]-]{0,80}\.plugin\.js$/.test(name ?? ""), "That file name can't be used");
+      need(!OWN_PARTS.includes(name), "That one is part of eskyflix. Everybody has it already");
       need(typeof source === "string" && source.length > 0 && source.length < 1.6e6, "That plugin is too big to send");
       need(typeof sig === "string" && /^[A-Za-z0-9+/=]{80,100}$/.test(sig), "That plugin isn't signed");
       this.run("INSERT OR REPLACE INTO plugins VALUES(?,?,?,?,?,?,?)", name, String(title ?? name).slice(0, 80), String(version ?? "").slice(0, 20), await sha(source), sig, source, Date.now());

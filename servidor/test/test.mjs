@@ -102,6 +102,9 @@ assert.equal((await call("polls", { token: dan.token })).polls[0].votes.length, 
 assert.ok((await call("notices", { token: ana.token })).notices.some((x) => x.kind === "winner" && x.data.title.id === "tt1")); ok("movie night: one vote each, the winner is announced");
 const wr = await call("wrapped", { token: dan.token }); assert.equal(wr.rows[0].seconds, 60); ok("Wrapped counts");
 
+assert.equal((await call("adminDefaults", { token: ana.token, values: { "lay.trailers": false } })).status, 403);
+await call("adminDefaults", { token: dan.token, values: { "lay.trailers": false, "set.subtitlesSize": 120 } });
+assert.equal((await call("me", { token: ana.token })).standard["set.subtitlesSize"], 120); assert.equal((await call("me", { token: dan.token })).standard, undefined); ok("the owner's choices are everybody's defaults");
 // Nicknames and friendships
 await call("friendSet", { token: dan.token, user: ana.me.id, nick: "Aninha", muted: true });
 let seen = (await call("people", { token: dan.token })).people.find((p) => p.id === ana.me.id); assert.equal(seen.nick, "Aninha"); assert.equal(seen.muted, true); assert.equal(seen.friend, true);
@@ -161,6 +164,7 @@ assert.notEqual((await call("calendar", { token: ana.token, fresh: true })).path
 const plug = { name: "x.plugin.js", title: "X", version: "1", code: "console.log(1)", sig: "A".repeat(88) };
 assert.equal((await call("adminPluginPush", { ...plug, token: ana.token })).status, 403); await call("adminPluginPush", { ...plug, token: dan.token }); assert.equal((await call("plugins", { token: ana.token })).plugins[0].name, "x.plugin.js"); assert.equal((await call("plugin", { token: ana.token, name: "x.plugin.js" })).code, plug.code);
 await call("adminPluginOff", { token: dan.token, name: "x.plugin.js" }); assert.equal((await call("plugins", { token: ana.token })).plugins.length, 0); ok("only the owner sends plugins");
+assert.equal((await call("adminPluginPush", { ...plug, name: "glass-layout.plugin.js", token: dan.token })).status, 400); ok("no plugin takes the place of the app's own parts");
 
 // The dashboard
 D.ws.send(JSON.stringify({ t: "ping", ms: 42, v: "1.5.0" })); await new Promise((r) => setTimeout(r, 200));
