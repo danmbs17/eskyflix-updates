@@ -85,6 +85,7 @@ export class Hub extends DurableObject {
       CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, user TEXT, ts INTEGER, kind TEXT, data TEXT, read INTEGER DEFAULT 0);
       CREATE INDEX IF NOT EXISTS notices_user ON notices(user,id);
       CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, user TEXT, ts INTEGER, text TEXT, info TEXT, done INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS friends(user TEXT, other TEXT, nick TEXT, muted INTEGER DEFAULT 0, off INTEGER DEFAULT 0, PRIMARY KEY(user,other)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
     `);
   }
@@ -287,7 +288,7 @@ export class Hub extends DurableObject {
     this.ctx.acceptWebSocket(pair[1], [me.id]);
     pair[1].serializeAttachment({ user: me.id, s: me.token.slice(0, 16), device: decodeURIComponent(device).slice(0, 60), w: null, at: Date.now() });
     const everyone = this.sockets().filter((s) => s.ws !== pair[1]);
-    pair[1].send(JSON.stringify({ t: "hello", you: me.id, online: [...this.online()], watching: everyone.filter((s) => s.w && (s.user === me.id || !this.isHidden(s.user))).map(({ user, device: from, w, s }) => ({ user, device: from, w, s })) }));
+    pair[1].send(JSON.stringify({ t: "hello", you: me.id, online: [...this.online()], watching: everyone.filter((s) => s.w && (s.user === me.id || !this.isHidden(s.user) && !this.apart(me.id, s.user))).map(({ user, device: from, w, s }) => ({ user, device: from, w, s })) }));
     this.tell(null, { t: "online", user: me.id, on: true });
     return new Response(null, { status: 101, webSocket: pair[0], headers: { "Sec-WebSocket-Protocol": "esky" } });
   }
@@ -316,7 +317,7 @@ export class Hub extends DurableObject {
       ws.serializeAttachment({ ...at, w });
       const note = { t: "watching", user: at.user, device: at.device, s: at.s, w };
       if (this.isHidden(at.user)) this.tell([at.user], note, at.s);
-      else this.tell(null, note, at.s);
+      else this.tell(this.circle(at.user), note, at.s);
     } else if (m.t === "react" && typeof m.room === "string" && /^party:/.test(m.room)) {
       this.tell(this.inRoom(m.room), { t: "react", room: m.room, user: at.user, e: String(m.e ?? "").slice(0, 8) }, at.s);
     } else if (m.t === "typing" && typeof m.to === "string") {
@@ -328,7 +329,7 @@ export class Hub extends DurableObject {
   async webSocketClose(ws) {
     const at = ws.deserializeAttachment();
     const left = this.sockets().some((s) => s.user === at.user && s.ws !== ws);
-    if (at.w) this.tell(null, { t: "watching", user: at.user, device: at.device, s: at.s, w: null });
+    if (at.w) this.tell(this.circle(at.user), { t: "watching", user: at.user, device: at.device, s: at.s, w: null });
     if (!left) this.tell(null, { t: "online", user: at.user, on: false });
   }
   webSocketError(ws) { return this.webSocketClose(ws); }
@@ -346,6 +347,18 @@ export class Hub extends DurableObject {
     this.tell([user], { t: "notice" });
   }
   people() { return this.all("SELECT * FROM users ORDER BY created").map((u) => this.person(u)); }
+  /** Everyone is a friend until one of the two says otherwise. */
+  apart(a, b) { return Boolean(this.one("SELECT 1 FROM friends WHERE off=1 AND (user=? AND other=? OR user=? AND other=?)", a, b, b, a)); }
+  circle(me) {
+    const away = new Set(this.all("SELECT user,other FROM friends WHERE off=1 AND (user=? OR other=?)", me, me).map((r) => r.user === me ? r.other : r.user));
+    return this.all("SELECT id FROM users").map((u) => u.id).filter((id) => !away.has(id));
+  }
+  close(me, id) { const u = this.friend(id); need(!this.apart(me.id, u.id), "You're not friends any more", 403); return u; }
+  bond(me, other, change) {
+    const old = this.one("SELECT * FROM friends WHERE user=? AND other=?", me, other) ?? { nick: null, muted: 0, off: 0 };
+    const now = { ...old, ...change };
+    this.run("INSERT OR REPLACE INTO friends VALUES(?,?,?,?,?)", me, other, now.nick, now.muted, now.off);
+  }
   friend(id) { const u = this.one("SELECT * FROM users WHERE id=?", String(id ?? "")); need(u, "That person isn't here any more", 404); return u; }
   dm(a, b) { return `dm:${[a, b].sort().join(":")}`; }
   mayRead(room, me) { return typeof room === "string" && (/^party:[\w.-]{4,80}$/.test(room) || room.startsWith("dm:") && room.slice(3).split(":").includes(me.id)); }
@@ -384,7 +397,34 @@ export class Hub extends DurableObject {
     devices(_, me) { return { devices: this.all("SELECT token,device,created,seen FROM sessions WHERE user=? ORDER BY seen DESC LIMIT 50", me.id).map((s) => ({ id: s.token.slice(0, 16), device: s.device, created: s.created, seen: s.seen, here: s.token === me.token })) }; },
     signout({ id }, me) { this.run("DELETE FROM sessions WHERE user=? AND substr(token,1,16)=?", me.id, id ? String(id) : me.token.slice(0, 16)); },
     people(_, me) {
-      return { people: this.people(), unread: this.all("SELECT m.room, COUNT(*) n FROM messages m LEFT JOIN reads r ON r.room=m.room AND r.user=? WHERE m.room LIKE 'dm:%' AND instr(m.room,?)>0 AND m.user<>? AND m.id>COALESCE(r.last,0) GROUP BY m.room", me.id, me.id, me.id), last: this.all("SELECT * FROM messages WHERE id IN (SELECT MAX(id) FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0 GROUP BY room)", me.id).map((r) => this.message(r)) };
+      const mine = new Map(this.all("SELECT * FROM friends WHERE user=?", me.id).map((f) => [f.other, f])), near = new Set(this.circle(me.id));
+      return { people: this.people().map((p) => ({ ...p, nick: mine.get(p.id)?.nick ?? null, muted: Boolean(mine.get(p.id)?.muted), friend: near.has(p.id), removed: Boolean(mine.get(p.id)?.off) })), unread: this.all("SELECT m.room, COUNT(*) n FROM messages m LEFT JOIN reads r ON r.room=m.room AND r.user=? WHERE m.room LIKE 'dm:%' AND instr(m.room,?)>0 AND m.user<>? AND m.id>COALESCE(r.last,0) GROUP BY m.room", me.id, me.id, me.id), last: this.all("SELECT * FROM messages WHERE id IN (SELECT MAX(id) FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0 GROUP BY room)", me.id).map((r) => this.message(r)) };
+    },
+    friendSet({ user, nick, muted }, me) {
+      const u = this.friend(user);
+      this.bond(me.id, u.id, { ...nick !== undefined ? { nick: nick ? text(nick, 24, "Nickname") : null } : {}, ...muted !== undefined ? { muted: muted ? 1 : 0 } : {} });
+      this.tell([me.id], { t: "people" });
+    },
+    friendRemove({ user }, me) {
+      const u = this.friend(user);
+      need(u.id !== me.id, "That's you");
+      this.bond(me.id, u.id, { off: 1 });
+      // Each leaves the lists the other one made.
+      for (const l of this.all("SELECT id,owner FROM lists WHERE owner IN (?,?)", me.id, u.id)) this.run("DELETE FROM list_people WHERE list=? AND user=?", l.id, l.owner === me.id ? u.id : me.id);
+      this.tell([me.id, u.id], { t: "people" });
+      this.tell([me.id, u.id], { t: "lists" });
+    },
+    friendAdd({ username }, me) {
+      this.slow(`friend:${me.id}`, 60);
+      const u = this.one("SELECT * FROM users WHERE username=?", String(username ?? "").trim().toLowerCase().replace(/^@/, ""));
+      need(u, "Nobody here has that username", 404);
+      need(u.id !== me.id, "That's you");
+      const was = this.apart(me.id, u.id);
+      this.bond(me.id, u.id, { off: 0 });
+      const waiting = this.apart(me.id, u.id);
+      if (waiting) this.notify(u.id, "friend", { user: me.id, username: me.username });
+      this.tell([me.id, u.id], { t: "people" });
+      return { name: u.name, waiting, already: !was };
     },
     upload({ library, addons, ifEmpty }, me) { if (Array.isArray(addons) && addons.length && !(ifEmpty && this.addonsOf(me.id))) this.put(me.id, "addons", addons.slice(0, 200)); return { saved: this.putLibrary(me.id, library ?? [], me.token.slice(0, 16)) }; },
 
@@ -394,7 +434,7 @@ export class Hub extends DurableObject {
       return { messages: this.all("SELECT * FROM messages WHERE room=? AND id<? ORDER BY id DESC LIMIT 60", room, Number(before) || Number.MAX_SAFE_INTEGER).reverse().map((r) => this.message(r)) };
     },
     send({ to, room, kind, body }, me) {
-      const where = to ? this.dm(me.id, this.friend(to).id) : room;
+      const where = to ? this.dm(me.id, this.close(me, to).id) : room;
       need(this.mayRead(where, me), "You can't write there", 403);
       need(to || where.startsWith("party:"), "You can't write there", 403);
       this.slow(`send:${me.id}`, 400);
@@ -453,7 +493,7 @@ export class Hub extends DurableObject {
     },
     listNew({ name }, me) { need(this.all("SELECT 1 FROM lists WHERE owner=?", me.id).length < 50, "That's a lot of lists. Delete one first"); const id = random(8); this.run("INSERT INTO lists VALUES(?,?,?,?)", id, text(name, 60, "Name"), me.id, Date.now()); this.run("INSERT INTO list_people VALUES(?,?)", id, me.id); this.tell([me.id], { t: "lists" }); return { id }; },
     listName({ id, name }, me) { const l = this.mine(id, me); this.run("UPDATE lists SET name=? WHERE id=?", text(name, 60, "Name"), l.id); this.tell(this.listPeople(l.id), { t: "lists" }); },
-    listInvite({ id, user }, me) { const l = this.mine(id, me), who = this.friend(user); this.run("INSERT OR IGNORE INTO list_people VALUES(?,?)", l.id, who.id); this.notify(who.id, "list", { user: me.id, list: l.id, name: l.name }); this.tell(this.listPeople(l.id), { t: "lists" }); },
+    listInvite({ id, user }, me) { const l = this.mine(id, me), who = this.close(me, user); this.run("INSERT OR IGNORE INTO list_people VALUES(?,?)", l.id, who.id); this.notify(who.id, "list", { user: me.id, list: l.id, name: l.name }); this.tell(this.listPeople(l.id), { t: "lists" }); },
     listLeave({ id, user }, me) {
       const l = this.mine(id, me), who = user ?? me.id;
       need(who === me.id || l.owner === me.id, "Only who made the list can do that", 403);
@@ -472,7 +512,7 @@ export class Hub extends DurableObject {
       need(Array.isArray(options) && options.length > 1 && options.length <= 10, "Pick 2 to 10 titles to vote on");
       const id = random(8), titles = options.map(titleOf);
       this.run("INSERT INTO polls(id,by,name,at,options,created) VALUES(?,?,?,?,?,?)", id, me.id, text(name || "Movie night", 60, "Name"), Number(at) || null, JSON.stringify(titles), Date.now());
-      for (const p of this.people()) if (p.id !== me.id) this.notify(p.id, "poll", { user: me.id, poll: id, name: name || "Movie night" });
+      for (const other of this.circle(me.id)) if (other !== me.id) this.notify(other, "poll", { user: me.id, poll: id, name: name || "Movie night" });
       this.tell(null, { t: "polls" });
       return { id };
     },

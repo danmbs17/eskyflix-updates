@@ -72,6 +72,18 @@ assert.equal((await call("polls", { token: dan.token })).polls[0].votes.length, 
 assert.ok((await call("notices", { token: ana.token })).notices.some((x) => x.kind === "winner" && x.data.title.id === "tt1")); ok("movie night: one vote each, the winner is announced");
 const wr = await call("wrapped", { token: dan.token }); assert.equal(wr.rows[0].seconds, 60); ok("Wrapped counts");
 
+// Nicknames and friendships
+await call("friendSet", { token: dan.token, user: ana.me.id, nick: "Aninha", muted: true });
+let seen = (await call("people", { token: dan.token })).people.find((p) => p.id === ana.me.id); assert.equal(seen.nick, "Aninha"); assert.equal(seen.muted, true); assert.equal(seen.friend, true);
+assert.equal((await call("people", { token: ana.token })).people.find((p) => p.id === ana.me.id).nick, null); ok("a nickname is only for who gave it");
+await call("friendRemove", { token: ana.token, user: dan.me.id });
+assert.equal((await call("send", { token: dan.token, to: ana.me.id, kind: "text", body: { text: "x" } })).status, 403);
+assert.equal((await call("people", { token: dan.token })).people.find((p) => p.id === ana.me.id).friend, false);
+A.got.length = 0; D.ws.send(JSON.stringify({ t: "watching", w: { id: "tt5", type: "movie", name: "Five", video: "tt5" } })); await new Promise((r) => setTimeout(r, 300)); assert.ok(!A.got.some((m) => m.t === "watching")); ok("someone removed sees and sends nothing");
+assert.equal((await call("friendAdd", { token: dan.token, username: "ana" })).waiting, true);
+assert.equal((await call("friendAdd", { token: ana.token, username: "@Dan" })).waiting, false);
+assert.equal((await call("people", { token: dan.token })).people.find((p) => p.id === ana.me.id).friend, true); ok("friends again when both want it");
+
 // Backup, devices, removal
 const copy = await call("export", { token: ana.token }); assert.equal(copy.library.length, 2); assert.ok(!JSON.stringify(copy).includes("hash\":\"") || copy.me.pin === null);
 assert.equal((await call("import", { token: bob.token, data: copy })).saved, 2); ok("backup and restore");
