@@ -12,9 +12,12 @@ export default {
     const { pathname } = new URL(request.url);
     if (pathname === "/") return page("eskyflix", "The server is running.");
     const invite = pathname.match(/^\/i\/([A-Z0-9]{8})$/);
-    if (invite) return page("You're invited to eskyflix", "Open eskyflix, choose <b>I have an invite</b> and type this code:", invite[1]);
+    if (invite) return page("You're invited to eskyflix", "Open eskyflix, choose <b>I have a code</b> and type it in:", invite[1]);
     if (!pathname.startsWith("/api/") && !pathname.startsWith("/v1/")) return json({ error: "Not found" }, 404);
-    return env.HUB.get(env.HUB.idFromName("main")).fetch(request);
+    // Where a session is from, roughly, as Cloudflare sees it. Nobody can send their own.
+    const inside = new Request(request);
+    inside.headers.set("X-Esky-Country", String(request.cf?.country ?? "").slice(0, 2));
+    return env.HUB.get(env.HUB.idFromName("main")).fetch(inside);
   }
 };
 
@@ -88,7 +91,12 @@ export class Hub extends DurableObject {
       CREATE TABLE IF NOT EXISTS friends(user TEXT, other TEXT, nick TEXT, muted INTEGER DEFAULT 0, off INTEGER DEFAULT 0, PRIMARY KEY(user,other)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
     `);
+    // An invite is kept for good once used: it says which account came from it.
+    for (const column of ["usedAt INTEGER", "note TEXT", "account TEXT", "off INTEGER DEFAULT 0"]) this.grow("invites", column);
+    this.grow("sessions", "country TEXT");
   }
+  /** Adds a column to a table of an older version. */
+  grow(table, column) { try { this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`); } catch { /* it is there */ } }
   all(query, ...args) { return this.sql.exec(query, ...args).toArray(); }
   one(query, ...args) { return this.all(query, ...args)[0] ?? null; }
   run(query, ...args) { this.sql.exec(query, ...args); }
@@ -133,10 +141,19 @@ export class Hub extends DurableObject {
     if (Date.now() - row.seen > 36e5) this.run("UPDATE sessions SET seen=? WHERE token=?", Date.now(), hash);
     return row;
   }
-  async session(user, device) {
+  async session(user, device, request) {
     const token = random(32);
-    this.run("INSERT INTO sessions VALUES(?,?,?,?,?)", await sha(token), user, String(device ?? "").slice(0, 60), Date.now(), Date.now());
+    this.run("INSERT INTO sessions(token,user,device,created,seen,country) VALUES(?,?,?,?,?,?)", await sha(token), user, String(device ?? "").slice(0, 60), Date.now(), Date.now(), request?.headers.get("X-Esky-Country") || null);
     return token;
+  }
+  /** Ends sessions, and the open lines that belong to them. */
+  cut(user, keep = null, only = null) {
+    for (const { token } of this.all("SELECT token FROM sessions WHERE user=?", user)) {
+      const s = token.slice(0, 16);
+      if (s === keep || only && s !== only) continue;
+      this.run("DELETE FROM sessions WHERE token=?", token);
+      for (const one of this.sockets()) if (one.user === user && one.s === s) try { one.ws.send(JSON.stringify({ t: "bye" })); one.ws.close(4001, "Signed out"); } catch { /* it is closing */ }
+    }
   }
   tries = new Map();
   slow(key, max = 8) {
@@ -261,21 +278,24 @@ export class Hub extends DurableObject {
       let row = null;
       if (!first) {
         const passed = this.slow(`join:${from}`, 20);
-        row = this.one("SELECT * FROM invites WHERE code=? AND used IS NULL AND expires>?", String(invite ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, ""), Date.now());
-        need(row, "That invite isn't valid any more. Ask for a new one", 403);
+        // Taken in one go, so that two people can never share a code. It is given back if the account can't be made.
+        row = this.one("UPDATE invites SET used='-' WHERE code=? AND used IS NULL AND COALESCE(off,0)=0 AND expires>? RETURNING *", String(invite ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, ""), Date.now());
+        need(row, "That code isn't valid. Ask the owner for a new one", 403);
         passed();
       }
-      const user = await this.create({ username, key, name, role: first ? "admin" : "friend" });
+      let user;
+      try { user = await this.create({ username, key, name, role: first ? "admin" : "friend" }); }
+      catch (error) { if (row) this.run("UPDATE invites SET used=NULL WHERE code=?", row.code); throw error; }
       if (row) {
-        this.run("UPDATE invites SET used=? WHERE code=?", user.id, row.code);
+        this.run("UPDATE invites SET used=?, usedAt=?, account=? WHERE code=?", user.id, Date.now(), user.username, row.code);
         this.notify(row.by, "joined", { user: user.id });
       }
       this.tell(null, { t: "people" });
-      return { token: await this.session(user.id, device), me: this.self(user) };
+      return { token: await this.session(user.id, device, request), me: this.self(user) };
     },
-    async signin({ username, key, device }) {
+    async signin({ username, key, device }, request) {
       const user = await this.check(username, key);
-      return { token: await this.session(user.id, device), me: this.self(user) };
+      return { token: await this.session(user.id, device, request), me: this.self(user) };
     }
   };
 
@@ -284,6 +304,7 @@ export class Hub extends DurableObject {
     need(request.headers.get("Upgrade") === "websocket", "Use a WebSocket", 426);
     const [, token, device = ""] = (request.headers.get("Sec-WebSocket-Protocol") ?? "").split(",").map((s) => s.trim());
     const me = await this.who(token);
+    this.run("UPDATE sessions SET seen=?, country=COALESCE(?,country) WHERE token=?", Date.now(), request.headers.get("X-Esky-Country") || null, me.token);
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1], [me.id]);
     pair[1].serializeAttachment({ user: me.id, s: me.token.slice(0, 16), device: decodeURIComponent(device).slice(0, 60), w: null, at: Date.now() });
@@ -320,6 +341,9 @@ export class Hub extends DurableObject {
       else this.tell(this.circle(at.user), note, at.s);
     } else if (m.t === "react" && typeof m.room === "string" && /^party:/.test(m.room)) {
       this.tell(this.inRoom(m.room), { t: "react", room: m.room, user: at.user, e: String(m.e ?? "").slice(0, 8) }, at.s);
+    } else if (m.t === "ping") {
+      // How long the last answer took, measured by the app itself.
+      ws.serializeAttachment({ ...at, ms: Math.max(0, Math.min(60000, Math.round(Number(m.ms)) || 0)), v: String(m.v ?? "").slice(0, 12) });
     } else if (m.t === "typing" && typeof m.to === "string") {
       this.tell([m.to], { t: "typing", user: at.user });
     } else if (m.t === "pause" && typeof m.s === "string") {
@@ -329,6 +353,7 @@ export class Hub extends DurableObject {
   async webSocketClose(ws) {
     const at = ws.deserializeAttachment();
     const left = this.sockets().some((s) => s.user === at.user && s.ws !== ws);
+    this.run("UPDATE sessions SET seen=? WHERE user=? AND substr(token,1,16)=?", Date.now(), at.user, at.s);
     if (at.w) this.tell(this.circle(at.user), { t: "watching", user: at.user, device: at.device, s: at.s, w: null });
     if (!left) this.tell(null, { t: "online", user: at.user, on: false });
   }
@@ -392,10 +417,10 @@ export class Hub extends DurableObject {
       need(KEY.test(next ?? ""), "Choose a password");
       const salt = random(16);
       this.run("UPDATE users SET hash=?, salt=? WHERE id=?", await sha(`${salt}:${next}`), salt, me.id);
-      this.run("DELETE FROM sessions WHERE user=? AND token<>?", me.id, me.token);
+      this.cut(me.id, me.token.slice(0, 16));
     },
     devices(_, me) { return { devices: this.all("SELECT token,device,created,seen FROM sessions WHERE user=? ORDER BY seen DESC LIMIT 50", me.id).map((s) => ({ id: s.token.slice(0, 16), device: s.device, created: s.created, seen: s.seen, here: s.token === me.token })) }; },
-    signout({ id }, me) { this.run("DELETE FROM sessions WHERE user=? AND substr(token,1,16)=?", me.id, id ? String(id) : me.token.slice(0, 16)); },
+    signout({ id }, me) { this.cut(me.id, null, id ? String(id) : me.token.slice(0, 16)); },
     people(_, me) {
       const mine = new Map(this.all("SELECT * FROM friends WHERE user=?", me.id).map((f) => [f.other, f])), near = new Set(this.circle(me.id));
       return { people: this.people().map((p) => ({ ...p, nick: mine.get(p.id)?.nick ?? null, muted: Boolean(mine.get(p.id)?.muted), friend: near.has(p.id), removed: Boolean(mine.get(p.id)?.off) })), unread: this.all("SELECT m.room, COUNT(*) n FROM messages m LEFT JOIN reads r ON r.room=m.room AND r.user=? WHERE m.room LIKE 'dm:%' AND instr(m.room,?)>0 AND m.user<>? AND m.id>COALESCE(r.last,0) GROUP BY m.room", me.id, me.id, me.id), last: this.all("SELECT * FROM messages WHERE id IN (SELECT MAX(id) FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0 GROUP BY room)", me.id).map((r) => this.message(r)) };
@@ -571,20 +596,43 @@ export class Hub extends DurableObject {
       return { saved };
     },
 
-    invite(_, me) {
-      this.slow(`invite:${me.id}`, 30);
-      this.run("DELETE FROM invites WHERE expires<? AND used IS NULL", Date.now());
+    // The owner
+    /** Everything the owner's dashboard shows. What someone hides from friends is hidden here as well. */
+    adminOverview() {
+      // The apps measure their ping when somebody looks, so that the server can rest in between.
+      if (Date.now() - (this.asked ?? 0) > 8000) { this.asked = Date.now(); this.tell(null, { t: "ping?" }); }
+      const live = this.sockets();
+      const from = new Map(this.all("SELECT * FROM invites WHERE used IS NOT NULL").map((i) => [i.used, i]));
+      const hours = new Map(this.all("SELECT user, SUM(seconds) n FROM watched GROUP BY user").map((r) => [r.user, r.n]));
+      const titles = new Map(this.all("SELECT user, COUNT(*) n FROM library GROUP BY user").map((r) => [r.user, r.n]));
+      return {
+        now: Date.now(),
+        people: this.all("SELECT * FROM users ORDER BY created").map((u) => {
+          const sessions = this.all("SELECT token,device,created,seen,country FROM sessions WHERE user=? ORDER BY seen DESC LIMIT 20", u.id).map((s) => {
+            const on = live.find((l) => l.user === u.id && l.s === s.token.slice(0, 16));
+            return { id: s.token.slice(0, 16), device: s.device, created: s.created, seen: on ? Date.now() : s.seen, country: s.country, online: Boolean(on), ms: on?.ms ?? null, version: on?.v ?? null };
+          });
+          const w = u.hidden ? null : live.filter((l) => l.user === u.id && l.w).sort((a, b) => b.w.at - a.w.at)[0]?.w;
+          const invite = from.get(u.id);
+          return { ...this.person(u), created: u.created, hidden: Boolean(u.hidden), sessions, seen: Math.max(u.created, ...sessions.map((s) => s.seen)), watching: w ? { name: w.name, label: w.label, paused: w.paused } : null, hours: Math.round((hours.get(u.id) ?? 0) / 360) / 10, titles: titles.get(u.id) ?? 0, invite: invite ? { code: invite.code, note: invite.note } : null };
+        }),
+        invites: this.all("SELECT * FROM invites ORDER BY created DESC LIMIT 300").map((i) => ({ code: i.code, note: i.note, created: i.created, expires: i.expires, user: i.used && i.used !== "-" ? i.used : null, usedAt: i.usedAt, account: i.account, here: Boolean(i.used && this.one("SELECT 1 FROM users WHERE id=?", i.used)), state: i.used ? "used" : i.off ? "off" : i.expires < Date.now() ? "late" : "open" }))
+      };
+    },
+    adminInviteNew({ note }, me) {
+      this.slow(`invite:${me.id}`, 60);
       const one = code();
-      this.run("INSERT INTO invites VALUES(?,?,?,?,NULL)", one, me.id, Date.now(), Date.now() + 7 * 864e5);
+      this.run("INSERT INTO invites(code,by,created,expires,used,note) VALUES(?,?,?,?,NULL,?)", one, me.id, Date.now(), Date.now() + 7 * 864e5, typeof note === "string" && note.trim() ? text(note, 40, "Note") : null);
       return { code: one };
     },
-
-    // The owner
-    async adminCreate({ username, key, name }) { const user = await this.create({ username, key, name }); this.tell(null, { t: "people" }); return this.person(user); },
-    async adminPassword({ user, key }) { const u = this.friend(user); need(KEY.test(key ?? ""), "Choose a password"); const salt = random(16); this.run("UPDATE users SET hash=?, salt=? WHERE id=?", await sha(`${salt}:${key}`), salt, u.id); this.run("DELETE FROM sessions WHERE user=?", u.id); },
+    adminInviteOff({ code: one }) { this.run("UPDATE invites SET off=1 WHERE code=? AND used IS NULL", String(one ?? "")); },
+    adminSignOut({ user, id }, me) { const u = this.friend(user); this.cut(u.id, u.id === me.id ? me.token.slice(0, 16) : null, id ? String(id) : null); },
+    async adminPassword({ user, key }) { const u = this.friend(user); need(KEY.test(key ?? ""), "Choose a password"); const salt = random(16); this.run("UPDATE users SET hash=?, salt=? WHERE id=?", await sha(`${salt}:${key}`), salt, u.id); this.cut(u.id); },
     adminRemove({ user }, me) {
       const u = this.friend(user);
       need(u.id !== me.id, "You can't remove yourself");
+      this.cut(u.id);
+      this.run("DELETE FROM friends WHERE user=? OR other=?", u.id, u.id);
       for (const { id } of this.all("SELECT id FROM lists WHERE owner=?", u.id)) { this.run("DELETE FROM list_people WHERE list=?", id); this.run("DELETE FROM list_titles WHERE list=?", id); this.run("DELETE FROM lists WHERE id=?", id); }
       for (const table of ["sessions", "docs", "library", "reads", "list_people", "comments", "votes", "watched", "notices", "reports"]) this.run(`DELETE FROM ${table} WHERE user=?`, u.id);
       this.run("DELETE FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0", u.id);
