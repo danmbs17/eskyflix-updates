@@ -167,6 +167,14 @@ export class Hub extends DurableObject {
     for (const column of ["usedAt INTEGER", "note TEXT", "account TEXT", "off INTEGER DEFAULT 0"]) this.grow("invites", column);
     this.grow("sessions", "country TEXT");
     this.grow("users", "calendar TEXT");
+    // Accounts used to start as everyone's friends. Those made after this moment, with nothing said between them yet, start over.
+    if (!this.config("strangers")) {
+      for (const u of this.all("SELECT id,created FROM users WHERE created>1798812000000")) for (const o of this.all("SELECT id FROM users WHERE created<?", u.created)) {
+        if (this.one("SELECT 1 FROM friends WHERE user=? AND other=? OR user=? AND other=?", u.id, o.id, o.id, u.id) || this.one("SELECT 1 FROM messages WHERE room=?", this.dm(u.id, o.id))) continue;
+        this.strangers(u.id, o.id);
+      }
+      this.run("INSERT OR REPLACE INTO config VALUES('strangers','1')");
+    }
   }
   /** Adds a column to a table of an older version. */
   grow(table, column) { try { this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`); } catch { /* it is there */ } }
@@ -275,6 +283,7 @@ export class Hub extends DurableObject {
     need(!this.one("SELECT 1 FROM users WHERE username=?", login), "That username is taken");
     const id = random(8), salt = random(16), now = Date.now();
     this.run("INSERT INTO users(id,username,hash,salt,role,name,created,modified) VALUES(?,?,?,?,?,?,?,?)", id, login, await sha(`${salt}:${key}`), salt, role, text(name || username, 24, "Name"), now, now);
+    for (const o of this.all("SELECT id FROM users WHERE id<>?", id)) this.strangers(id, o.id);
     return this.one("SELECT * FROM users WHERE id=?", id);
   }
   person(u) { return { id: u.id, username: u.username, name: u.name, color: u.color, photo: u.photo, role: u.role }; }
@@ -463,13 +472,14 @@ export class Hub extends DurableObject {
     this.tell([user], { t: "notice" });
   }
   people() { return this.all("SELECT * FROM users ORDER BY created").map((u) => this.person(u)); }
-  /** Everyone is a friend until one of the two says otherwise. */
-  apart(a, b) { return Boolean(this.one("SELECT 1 FROM friends WHERE off=1 AND (user=? AND other=? OR user=? AND other=?)", a, b, b, a)); }
+  /** off: 0 wants to be a friend, 1 ended it, 2 never asked. They are friends when both have 0, or no row from before. */
+  strangers(a, b) { for (const [x, y] of [[a, b], [b, a]]) this.run("INSERT OR REPLACE INTO friends VALUES(?,?,NULL,0,2)", x, y); }
+  apart(a, b) { return Boolean(this.one("SELECT 1 FROM friends WHERE off<>0 AND (user=? AND other=? OR user=? AND other=?)", a, b, b, a)); }
   circle(me) {
-    const away = new Set(this.all("SELECT user,other FROM friends WHERE off=1 AND (user=? OR other=?)", me, me).map((r) => r.user === me ? r.other : r.user));
+    const away = new Set(this.all("SELECT user,other FROM friends WHERE off<>0 AND (user=? OR other=?)", me, me).map((r) => r.user === me ? r.other : r.user));
     return this.all("SELECT id FROM users").map((u) => u.id).filter((id) => !away.has(id));
   }
-  close(me, id) { const u = this.friend(id); need(!this.apart(me.id, u.id), "You're not friends any more", 403); return u; }
+  close(me, id) { const u = this.friend(id); need(!this.apart(me.id, u.id), "You're not friends", 403); return u; }
   bond(me, other, change) {
     const old = this.one("SELECT * FROM friends WHERE user=? AND other=?", me, other) ?? { nick: null, muted: 0, off: 0 };
     const now = { ...old, ...change };
@@ -574,7 +584,10 @@ export class Hub extends DurableObject {
     signout({ id }, me) { this.cut(me.id, null, id ? String(id) : me.token.slice(0, 16)); },
     people(_, me) {
       const mine = new Map(this.all("SELECT * FROM friends WHERE user=?", me.id).map((f) => [f.other, f])), near = new Set(this.circle(me.id));
-      return { people: this.people().map((p) => ({ ...p, nick: mine.get(p.id)?.nick ?? null, muted: Boolean(mine.get(p.id)?.muted), friend: near.has(p.id), removed: Boolean(mine.get(p.id)?.off) })), unread: this.all("SELECT m.room, COUNT(*) n FROM messages m LEFT JOIN reads r ON r.room=m.room AND r.user=? WHERE m.room LIKE 'dm:%' AND instr(m.room,?)>0 AND m.user<>? AND m.id>COALESCE(r.last,0) GROUP BY m.room", me.id, me.id, me.id), last: this.all("SELECT * FROM messages WHERE id IN (SELECT MAX(id) FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0 GROUP BY room)", me.id).map((r) => this.message(r)) };
+      // Who never had anything to do with them isn't listed. An account is found by typing its username.
+      const asked = new Set(this.all("SELECT user FROM friends WHERE other=? AND off=0", me.id).map((f) => f.user));
+      const met = (p) => near.has(p.id) || me.role === "admin" || mine.has(p.id) && mine.get(p.id).off !== 2 || asked.has(p.id) || Boolean(this.one("SELECT 1 FROM messages WHERE room=?", this.dm(me.id, p.id)));
+      return { people: this.people().filter(met).map((p) => ({ ...p, nick: mine.get(p.id)?.nick ?? null, muted: Boolean(mine.get(p.id)?.muted), friend: near.has(p.id), removed: mine.get(p.id)?.off === 1, asked: asked.has(p.id) && !near.has(p.id) })), unread: this.all("SELECT m.room, COUNT(*) n FROM messages m LEFT JOIN reads r ON r.room=m.room AND r.user=? WHERE m.room LIKE 'dm:%' AND instr(m.room,?)>0 AND m.user<>? AND m.id>COALESCE(r.last,0) GROUP BY m.room", me.id, me.id, me.id), last: this.all("SELECT * FROM messages WHERE id IN (SELECT MAX(id) FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0 GROUP BY room)", me.id).map((r) => this.message(r)) };
     },
     friendSet({ user, nick, muted }, me) {
       const u = this.friend(user);
@@ -662,12 +675,12 @@ export class Hub extends DurableObject {
     },
 
     // Comments
-    comments({ title }) { return { comments: this.all("SELECT * FROM comments WHERE title=? ORDER BY id DESC LIMIT 200", String(title ?? "")) }; },
+    comments({ title }, me) { const near = new Set(this.circle(me.id)); return { comments: this.all("SELECT * FROM comments WHERE title=? ORDER BY id DESC LIMIT 200", String(title ?? "")).filter((c) => near.has(c.user)) }; },
     comment({ title, text: words, spoiler }, me) {
       this.slow(`comment:${me.id}`, 60);
       const t = titleOf(title);
       const row = this.one("INSERT INTO comments(title,user,ts,text,spoiler) VALUES(?,?,?,?,?) RETURNING *", t.id, me.id, Date.now(), text(words, 1000, "Comment"), spoiler ? 1 : 0);
-      for (const { user } of this.all("SELECT DISTINCT user FROM comments WHERE title=? AND user<>?", t.id, me.id)) this.notify(user, "comment", { user: me.id, title: t });
+      for (const { user } of this.all("SELECT DISTINCT user FROM comments WHERE title=? AND user<>?", t.id, me.id)) if (!this.apart(user, me.id)) this.notify(user, "comment", { user: me.id, title: t });
       this.tell(null, { t: "comment", title: t.id });
       return row;
     },
@@ -693,7 +706,7 @@ export class Hub extends DurableObject {
     listRemove({ id, title }, me) { const l = this.mine(id, me); this.run("DELETE FROM list_titles WHERE list=? AND id=?", l.id, String(title)); this.tell(this.listPeople(l.id), { t: "lists" }); },
 
     // Movie night
-    polls() { return { polls: this.all("SELECT * FROM polls WHERE created>? ORDER BY created DESC LIMIT 20", Date.now() - 60 * 864e5).map((p) => ({ ...p, options: JSON.parse(p.options), votes: this.all("SELECT user,option FROM votes WHERE poll=?", p.id) })) }; },
+    polls(_, me) { const near = new Set(this.circle(me.id)); return { polls: this.all("SELECT * FROM polls WHERE created>? ORDER BY created DESC LIMIT 100", Date.now() - 60 * 864e5).filter((p) => near.has(p.by)).slice(0, 20).map((p) => ({ ...p, options: JSON.parse(p.options), votes: this.all("SELECT user,option FROM votes WHERE poll=?", p.id) })) }; },
     pollNew({ name, at, options }, me) {
       need(Array.isArray(options) && options.length > 1 && options.length <= 10, "Pick 2 to 10 titles to vote on");
       const id = random(8), titles = options.map(titleOf);
@@ -719,7 +732,7 @@ export class Hub extends DurableObject {
         for (const v of this.all("SELECT option FROM votes WHERE poll=?", p.id)) count[v.option] = (count[v.option] ?? 0) + 1;
         const titles = JSON.parse(p.options);
         const winner = titles.slice().sort((a, b) => (count[b.id] ?? 0) - (count[a.id] ?? 0))[0];
-        for (const one of this.people()) if (one.id !== me.id) this.notify(one.id, "winner", { poll: p.id, name: p.name, title: winner });
+        for (const one of this.circle(p.by)) if (one !== me.id) this.notify(one, "winner", { poll: p.id, name: p.name, title: winner });
       }
       this.tell(null, { t: "polls" });
     },
@@ -730,7 +743,8 @@ export class Hub extends DurableObject {
       const rows = this.all("SELECT day,id,seconds,title,hours FROM watched WHERE user=? AND day LIKE ? ORDER BY day", me.id, `${y}-%`).map((r) => ({ day: r.day, id: r.id, seconds: r.seconds, title: JSON.parse(r.title), hours: JSON.parse(r.hours) }));
       const others = this.all("SELECT user, SUM(seconds) seconds FROM watched WHERE day LIKE ? GROUP BY user", `${y}-%`);
       const twins = this.all("SELECT b.user, COUNT(DISTINCT b.id) n FROM watched a JOIN watched b ON a.id=b.id AND b.user<>a.user WHERE a.user=? AND a.day LIKE ? AND b.day LIKE ? GROUP BY b.user ORDER BY n DESC", me.id, `${y}-%`, `${y}-%`);
-      return { year: y, rows, others: others.filter((o) => !this.isHidden(o.user) || o.user === me.id), twins: twins.filter((o) => !this.isHidden(o.user)) };
+      const near = new Set(this.circle(me.id));
+      return { year: y, rows, others: others.filter((o) => near.has(o.user) && !this.isHidden(o.user) || o.user === me.id), twins: twins.filter((o) => near.has(o.user) && !this.isHidden(o.user)) };
     },
 
     /** The address of this account's calendar. `fresh` makes a new one, and the old one stops working. */
