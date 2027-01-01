@@ -158,6 +158,7 @@ export class Hub extends DurableObject {
       CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, user TEXT, ts INTEGER, text TEXT, info TEXT, done INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS friends(user TEXT, other TEXT, nick TEXT, muted INTEGER DEFAULT 0, off INTEGER DEFAULT 0, PRIMARY KEY(user,other)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS plugins(name TEXT PRIMARY KEY, title TEXT, version TEXT, hash TEXT, sig TEXT, code TEXT, ts INTEGER) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS addons(url TEXT PRIMARY KEY, data TEXT NOT NULL, everyone INTEGER, ts INTEGER) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS releases(build INTEGER PRIMARY KEY, version TEXT, app INTEGER, channel TEXT, manifest BLOB, sig BLOB, ts INTEGER, off INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS release_files(build INTEGER, name TEXT, data BLOB, PRIMARY KEY(build,name)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS words(key TEXT PRIMARY KEY, value TEXT, ts INTEGER) WITHOUT ROWID;
@@ -167,6 +168,12 @@ export class Hub extends DurableObject {
     for (const column of ["usedAt INTEGER", "note TEXT", "account TEXT", "off INTEGER DEFAULT 0"]) this.grow("invites", column);
     this.grow("sessions", "country TEXT");
     this.grow("users", "calendar TEXT");
+    // The owner's add-ons used to be handed to new accounts as one list. Now each one is on for everyone, or not.
+    const handed = this.config("addons");
+    if (handed) {
+      for (const a of JSON.parse(handed)) if (!a.flags?.protected && !a.flags?.official) this.run("INSERT OR IGNORE INTO addons VALUES(?,?,1,?)", a.transportUrl, JSON.stringify(a), Date.now());
+      this.run("DELETE FROM config WHERE key='addons'");
+    }
     // Accounts used to start as everyone's friends. Those made after this moment, with nothing said between them yet, start over.
     if (!this.config("strangers")) {
       for (const u of this.all("SELECT id,created FROM users WHERE created>1798812000000")) for (const o of this.all("SELECT id FROM users WHERE created<?", u.created)) {
@@ -295,7 +302,21 @@ export class Hub extends DurableObject {
   coreUser(u) {
     return { _id: u.id, email: u.username, fbId: null, appleId: null, avatar: null, lastModified: new Date(u.modified).toISOString(), dateRegistered: new Date(u.created).toISOString(), trakt: null, premium_expire: null, parent_id: null, gdpr_consent: { tos: true, privacy: true, marketing: false, from: null } };
   }
-  addonsOf(id) { return this.one("SELECT value,modified FROM docs WHERE user=? AND key='addons'", id) ?? (this.config("addons") ? { value: this.config("addons"), modified: 0 } : null); }
+  /** An account's own add-ons, with those the owner turned on for everyone and without those turned off. The owner has just their own. */
+  addonsOf(id) {
+    const ownDoc = (user) => this.one("SELECT value,modified FROM docs WHERE user=? AND key='addons'", user), own = ownDoc(id);
+    const user = this.one("SELECT role FROM users WHERE id=?", id);
+    if (!user || user.role === "admin") return own;
+    const set = this.all("SELECT * FROM addons WHERE everyone IS NOT NULL ORDER BY ts"), on = set.filter((r) => r.everyone).map((r) => JSON.parse(r.data));
+    if (!own && !on.length) return null;
+    const first = () => { const boss = this.one("SELECT id FROM users WHERE role='admin'"), list = boss && ownDoc(boss.id); return list ? JSON.parse(list.value).filter((a) => a.flags?.official) : []; };
+    return { value: JSON.stringify([...this.ownOnly(own ? JSON.parse(own.value) : first()), ...on]), modified: Math.max(own?.modified ?? 0, ...set.map((r) => r.ts)) };
+  }
+  /** What is the owner's to give or take isn't kept in anybody's own list. */
+  ownOnly(list) {
+    const set = this.all("SELECT * FROM addons WHERE everyone IS NOT NULL"), urls = new Set(set.map((r) => r.url)), ids = new Set(set.filter((r) => r.everyone).map((r) => JSON.parse(r.data).manifest?.id));
+    return list.filter((a) => !urls.has(a.transportUrl) && !ids.has(a.manifest?.id));
+  }
 
   // ---------- What the app's core asks of an account ----------
   core = {
@@ -326,7 +347,7 @@ export class Hub extends DurableObject {
       else if (addAddon) list = [...list.filter((a) => a.transportUrl !== addAddon.transportUrl), addAddon];
       else if (removeAddon) list = list.filter((a) => a.transportUrl !== (removeAddon.transportUrl ?? removeAddon));
       need(list.length <= 200, "Too many add-ons");
-      this.put(me.id, "addons", list);
+      this.put(me.id, "addons", me.role === "admin" ? list : this.ownOnly(list));
       this.tell([me.id], { t: "sync", what: "addons" }, authKey);
       return { success: true };
     },
@@ -847,9 +868,24 @@ export class Hub extends DurableObject {
         need(set[key] === null || typeof set[key] === "string" && /^[\w.-]{8,400}$/.test(set[key].trim()), "That key doesn't look right");
         this.run("INSERT OR REPLACE INTO config VALUES(?,?)", key, set[key] ? set[key].trim() : null);
       }
-      if (set && "addons" in set) this.run("INSERT OR REPLACE INTO config VALUES('addons',?)", set.addons ? this.addonsOf(me.id)?.value ?? null : null);
-      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), tmdb: Boolean(this.config("tmdb")), discord: this.config("discord"), addons: this.config("addons") ? JSON.parse(this.config("addons")).map((a) => a.manifest?.name) : null };
+      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), tmdb: Boolean(this.config("tmdb")), discord: this.config("discord") };
     },
+    // Add-ons the owner has, or keeps turned off, and whether everyone gets them
+    adminAddons() { return { addons: this.all("SELECT * FROM addons ORDER BY ts").map((r) => ({ url: r.url, addon: JSON.parse(r.data), everyone: r.everyone === null ? null : Boolean(r.everyone) })) }; },
+    adminAddon({ addon, everyone }) {
+      need(typeof addon?.transportUrl === "string" && /^https?:\/\//.test(addon.transportUrl) && addon.transportUrl.length < 6000 && typeof addon.manifest?.id === "string", "That isn't an add-on");
+      need(!addon.flags?.protected, "That one is part of the app");
+      const data = JSON.stringify({ transportUrl: addon.transportUrl, manifest: addon.manifest, flags: { official: Boolean(addon.flags?.official), protected: false } }), old = this.one("SELECT * FROM addons WHERE url=?", addon.transportUrl);
+      need(data.length < 3e5, "That's too big");
+      need(old || this.one("SELECT COUNT(*) n FROM addons").n < 200, "Too many add-ons");
+      const now = everyone === undefined ? old?.everyone ?? null : everyone ? 1 : 0;
+      this.run("INSERT OR REPLACE INTO addons VALUES(?,?,?,?)", addon.transportUrl, data, now, old && everyone === undefined ? old.ts : Date.now());
+      if (everyone === undefined) return;
+      // Those who had it in a list of their own lose it there too, so that off is off.
+      for (const d of this.all("SELECT d.user,d.value FROM docs d JOIN users u ON u.id=d.user WHERE d.key='addons' AND u.role<>'admin'")) { const list = JSON.parse(d.value), kept = this.ownOnly(list); if (kept.length !== list.length) this.put(d.user, "addons", kept); }
+      this.tell(null, { t: "sync", what: "addons" });
+    },
+    adminAddonForget({ url }) { this.run("DELETE FROM addons WHERE url=? AND COALESCE(everyone,0)=0", String(url ?? "")); },
     async adminPluginPush({ name, title, version, code: source, sig }) {
       need(/^[\w][\w .()\[\]-]{0,80}\.plugin\.js$/.test(name ?? ""), "That file name can't be used");
       need(typeof source === "string" && source.length > 0 && source.length < 1.6e6, "That plugin is too big to send");

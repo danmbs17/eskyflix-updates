@@ -57,6 +57,19 @@ assert.equal((await core("datastoreMeta", { authKey: dan.token, collection: "lib
 assert.ok((await core("addonCollectionGet", { authKey: auth })).error);
 await core("addonCollectionSet", { authKey: auth, addons: [{ transportUrl: "https://a/manifest.json", manifest: { name: "A" } }] });
 assert.equal((await core("addonCollectionGet", { authKey: auth })).result.addons.length, 1); ok("add-ons sync");
+{
+  const get = async (who) => ((await core("addonCollectionGet", { authKey: who.token })).result?.addons ?? []).map((a) => a.manifest.name), one = (name) => ({ transportUrl: `https://${name}/manifest.json`, manifest: { id: name, name }, flags: { official: false, protected: false } });
+  await core("addonCollectionSet", { authKey: ana.token, addons: [one("Hers"), one("Both")] });
+  const danHas = await get(dan);
+  assert.equal((await call("adminAddon", { token: ana.token, addon: one("X"), everyone: true })).status, 403);
+  await call("adminAddon", { token: dan.token, addon: one("Given"), everyone: true }); await call("adminAddon", { token: dan.token, addon: one("Both"), everyone: true }); await call("adminAddon", { token: dan.token, addon: one("Shelf") });
+  assert.deepEqual(await get(ana), ["Hers", "Given", "Both"]); assert.deepEqual(await get(dan), danHas); ok("an add-on for everyone reaches the others, and not the owner's own list");
+  await core("addonCollectionSet", { authKey: ana.token, addons: [one("Hers"), one("Given"), one("Both"), one("New")] });
+  await call("adminAddon", { token: dan.token, addon: one("Given"), everyone: false }); await call("adminAddon", { token: dan.token, addon: one("Both"), everyone: false });
+  assert.deepEqual(await get(ana), ["Hers", "New"]); ok("turned off, it is gone for everyone");
+  for (const n of ["Given", "Both", "Shelf"]) await call("adminAddonForget", { token: dan.token, url: one(n).transportUrl });
+  assert.deepEqual(await get(ana), ["Hers", "New"]); assert.equal((await call("adminAddons", { token: dan.token })).addons.length, 0); ok("and stays gone once it is forgotten");
+}
 
 // Live
 D.ws.send(JSON.stringify({ t: "watching", seconds: 60, genres: ["Drama"], hour: 21, w: { id: "tt1", type: "movie", name: "One", video: "tt1", time: 10, duration: 100 } }));
