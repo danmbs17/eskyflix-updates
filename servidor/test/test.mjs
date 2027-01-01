@@ -34,7 +34,7 @@ ok("only the owner runs the server");
 assert.equal((await call("me", { token: "0".repeat(64) })).status, 401);
 for (const name of ["constructor", "__proto__", "toString"]) assert.equal((await call(name, { token: dan.token })).status, 404); ok("no way in without a session");
 
-// Stremio's core
+// What the app's core asks
 const login = await core("login", { type: "Auth", email: "ana", password: await key("ana", "b"), facebook: false });
 assert.equal(login.result.user.email, "ana"); assert.equal(login.result.user.premium_expire, null);
 const auth = login.result.authKey;

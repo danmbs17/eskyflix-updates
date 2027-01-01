@@ -13,14 +13,17 @@ export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     const { pathname } = new URL(request.url);
-    if (pathname === "/") return page("eskyflix", "The server is running.");
+    const pt = /^\s*pt/i.test(request.headers.get("Accept-Language") ?? "");
+    if (pathname === "/") return page("eskyflix", pt ? "O servidor est\u00e1 funcionando." : "The server is running.");
     const invite = pathname.match(/^\/i\/([A-Z0-9]{8})$/);
-    if (invite) return page("You're invited to eskyflix", "Open eskyflix, choose <b>I have a code</b> and type it in:", invite[1]);
+    if (invite) return pt ? page("Voc\u00ea foi convidado para o eskyflix", "Abra o eskyflix, escolha <b>Tenho um c\u00f3digo</b> e digite:", invite[1]) : page("You're invited to eskyflix", "Open eskyflix, choose <b>I have a code</b> and type it in:", invite[1]);
     if (pathname === "/icon.png") return new Response(Uint8Array.from(atob(ICON), (c) => c.charCodeAt(0)), { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=604800", ...CORS } });
     const calendar = pathname.match(/^\/calendar\/([0-9a-f]{40})\.ics$/);
     if (calendar) return calendarOf(hub(env), calendar[1]);
     const room = pathname.match(/^\/v1\/room\/([0-9a-f]{24})$/);
     if (room) return enterRoom(request, env, room[1]);
+    const file = pathname.match(/^\/app\/(?:(stable|beta)\/)?([A-Za-z0-9][\w.-]{0,80})$/);
+    if (file) return appFile(hub(env), file[1], file[2]);
     if (!pathname.startsWith("/api/") && !pathname.startsWith("/v1/")) return json({ error: "Not found" }, 404);
     // Where a session is from, roughly, as Cloudflare sees it. Nobody can send their own.
     const inside = new Request(request);
@@ -45,6 +48,15 @@ async function enterRoom(request, env, id) {
   inside.headers.set("X-Esky-Make", make === "make" ? "1" : "0");
   inside.headers.delete("Sec-WebSocket-Protocol");
   return roomOf(env, id, NEAR[request.cf?.continent]).fetch(inside);
+}
+
+// ---------- Updates ----------
+// The owner's app signs them, and every app checks that signature again. This only hands them out.
+const KINDS = { js: "text/javascript", css: "text/css", json: "application/json", png: "image/png", jpg: "image/jpeg", sig: "application/octet-stream" };
+async function appFile(hubs, channel, name) {
+  const data = await hubs.released(channel ?? null, name);
+  if (!data) return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
+  return new Response(data, { headers: { "Content-Type": KINDS[name.split(".").pop()] ?? "application/octet-stream", "Cache-Control": "no-store", ...CORS } });
 }
 
 // ---------- The calendar other apps subscribe to ----------
@@ -105,6 +117,8 @@ const same = (a, b) => {
 const USERNAME = /^[a-z0-9][a-z0-9._-]{1,23}$/;
 const KEY = /^[0-9a-f]{64}$/; // what the app makes out of a password; the password itself never leaves the device
 const PHOTO = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const bytesOf = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer;
+const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const day = (ms) => new Date(ms).toISOString().slice(0, 10);
 
 /** What a title needs to be drawn anywhere. */
@@ -144,6 +158,9 @@ export class Hub extends DurableObject {
       CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, user TEXT, ts INTEGER, text TEXT, info TEXT, done INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS friends(user TEXT, other TEXT, nick TEXT, muted INTEGER DEFAULT 0, off INTEGER DEFAULT 0, PRIMARY KEY(user,other)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS plugins(name TEXT PRIMARY KEY, title TEXT, version TEXT, hash TEXT, sig TEXT, code TEXT, ts INTEGER) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS releases(build INTEGER PRIMARY KEY, version TEXT, app INTEGER, channel TEXT, manifest BLOB, sig BLOB, ts INTEGER, off INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS release_files(build INTEGER, name TEXT, data BLOB, PRIMARY KEY(build,name)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS words(key TEXT PRIMARY KEY, value TEXT, ts INTEGER) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
     `);
     // An invite is kept for good once used: it says which account came from it.
@@ -183,7 +200,7 @@ export class Hub extends DurableObject {
     } catch (error) {
       if (!(error instanceof Refused)) console.error(url.pathname, error);
       const message = error instanceof Refused ? error.message : "Something went wrong";
-      // Stremio's core reads errors from a 200 answer.
+      // The app's core reads errors from a 200 answer.
       return url.pathname.startsWith("/api/") ? json({ error: { message, code: error.status === 401 ? 1 : 2 } }) : json({ error: message }, error.status ?? 500);
     }
   }
@@ -195,6 +212,17 @@ export class Hub extends DurableObject {
     const u = this.one("SELECT id FROM users WHERE calendar=?", key);
     if (!u) return null;
     return this.all("SELECT data FROM library WHERE user=? ORDER BY mtime DESC", u.id).map((r) => JSON.parse(r.data)).filter((i) => i.type === "series" && /^tt\d+$/.test(i._id) && (!i.removed || i.temp)).map((i) => i._id).slice(0, 500);
+  }
+
+  /** A file of the newest version a channel has. Early testers get whatever is newest. */
+  latest(channel) { return this.one(`SELECT * FROM releases WHERE off=0 ${channel === "beta" ? "" : "AND channel='stable'"} ORDER BY build DESC LIMIT 1`); }
+  released(channel, name) {
+    if (!channel) { const all = JSON.parse(this.config("installer") ?? "null"); return all && { "app.json": bytesOf(all.data), "app.sig": bytesOf(all.sig) }[name] || null; }
+    const r = this.latest(channel);
+    if (!r) return null;
+    if (name === "manifest.json") return r.manifest;
+    if (name === "manifest.sig") return r.sig;
+    return this.one("SELECT data FROM release_files WHERE build=? AND name=?", r.build, name)?.data ?? null;
   }
 
   // ---------- Accounts ----------
@@ -254,13 +282,13 @@ export class Hub extends DurableObject {
     const docs = Object.fromEntries(this.all("SELECT key,value,modified FROM docs WHERE user=? AND key NOT IN ('addons')", u.id).map((d) => [d.key, { value: JSON.parse(d.value), modified: d.modified }]));
     return { ...this.person(u), pin: u.pin ? JSON.parse(u.pin) : null, hidden: Boolean(u.hidden), docs, modified: u.modified };
   }
-  /** The shape Stremio's core expects of an account. Paid features stay off: they belong to Stremio. */
+  /** The shape the app's core expects of an account. */
   coreUser(u) {
     return { _id: u.id, email: u.username, fbId: null, appleId: null, avatar: null, lastModified: new Date(u.modified).toISOString(), dateRegistered: new Date(u.created).toISOString(), trakt: null, premium_expire: null, parent_id: null, gdpr_consent: { tos: true, privacy: true, marketing: false, from: null } };
   }
   addonsOf(id) { return this.one("SELECT value,modified FROM docs WHERE user=? AND key='addons'", id) ?? (this.config("addons") ? { value: this.config("addons"), modified: 0 } : null); }
 
-  // ---------- What Stremio's core asks of an account ----------
+  // ---------- What the app's core asks of an account ----------
   core = {
     async login({ email, password }) {
       const user = await this.check(email, password);
@@ -454,6 +482,66 @@ export class Hub extends DurableObject {
   mine(list, me) { const row = this.one("SELECT l.* FROM lists l JOIN list_people p ON p.list=l.id WHERE l.id=? AND p.user=?", String(list ?? ""), me.id); need(row, "That list isn't here any more", 404); return row; }
   listPeople(list) { return this.all("SELECT user FROM list_people WHERE list=?", list).map((r) => r.user); }
 
+  // ---------- Words in Portuguese ----------
+  kept(key, days) { const r = this.one("SELECT value,ts FROM words WHERE key=?", key); return r && Date.now() - r.ts < days * 864e5 ? r.value : null; }
+  keep(key, value) { this.run("INSERT OR REPLACE INTO words VALUES(?,?,?)", key, value, Date.now()); return value; }
+  working = new Map();
+  /** One question at a time for the same thing, however many people ask. */
+  once(key, work) {
+    if (!this.working.has(key)) this.working.set(key, work().finally(() => this.working.delete(key)));
+    return this.working.get(key);
+  }
+  async tmdb(id, type, spot) {
+    const key = `tmdb:${id}:${spot}`, old = this.kept(key, 30);
+    if (old !== null) return old;
+    const season = spot.split(":")[0];
+    await this.once(`tmdb:${id}:${season}`, async () => {
+      const secret = this.config("tmdb"), ask = async (path) => {
+        const u = new URL(`https://api.themoviedb.org/3/${path}`);
+        u.searchParams.set("language", "pt-BR");
+        if (secret.length < 60) u.searchParams.set("api_key", secret);
+        const r = await fetch(u, { headers: secret.length < 60 ? {} : { Authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(8e3) });
+        if (!r.ok) throw new Error(`TMDB ${r.status}`);
+        return r.json();
+      };
+      let number = this.kept(`tmdb:${id}`, 90);
+      if (number === null || !spot) {
+        const found = await ask(`find/${id}?external_source=imdb_id`), one = (type === "series" ? found.tv_results : found.movie_results)?.[0];
+        number = this.keep(`tmdb:${id}`, String(one?.id ?? ""));
+        this.keep(`tmdb:${id}:`, one?.overview ?? "");
+      }
+      if (!spot) return;
+      const list = number ? (await ask(`tv/${number}/season/${season}`)).episodes ?? [] : [];
+      for (const e of list) { this.keep(`tmdb:${id}:${season}:${e.episode_number}:name`, /^epis[oó]dio \d+$/i.test(e.name ?? "") ? "" : e.name ?? ""); this.keep(`tmdb:${id}:${season}:${e.episode_number}:text`, e.overview ?? ""); }
+      if (this.kept(key, 30) === null) this.keep(key, "");
+    });
+    return this.kept(key, 30);
+  }
+  async translated(en) {
+    const key = `pt:${(await sha(en)).slice(0, 32)}`, old = this.kept(key, 3650);
+    if (old !== null) return old || null;
+    if (!this.env.AI || Date.now() < (this.tired ?? 0)) return null;
+    return this.once(key, async () => {
+      const ways = [
+        async () => {
+          const r = await this.env.AI.run("@cf/mistralai/mistral-small-3.1-24b-instruct", { temperature: 0.2, max_tokens: 900, messages: [{ role: "system", content: "You translate film and series descriptions from English to natural Brazilian Portuguese. Keep the names of people, characters and places. Answer with the translation alone: no quotes, no notes, no English." }, { role: "user", content: en }] });
+          return String(r?.response ?? r?.choices?.[0]?.message?.content ?? "").trim();
+        },
+        async () => String((await this.env.AI.run("@cf/meta/m2m100-1.2b", { text: en, source_lang: "english", target_lang: "portuguese" }))?.translated_text ?? "").trim()
+      ];
+      for (const way of ways) try {
+        const pt = await way();
+        // Something three times as long isn't a translation.
+        if (pt && pt.length < en.length * 3 + 40) return this.keep(key, pt);
+      } catch (error) {
+        console.warn("translate", error.message);
+        // The day's free share is used up: the originals stay until later.
+        if (/4006|neurons|limit|quota/i.test(error.message)) { this.tired = Date.now() + 18e5; return null; }
+      }
+      return null;
+    });
+  }
+
   // ---------- Signed in ----------
   calls = {
     me(_, me) { return this.self(me); },
@@ -539,6 +627,11 @@ export class Hub extends DurableObject {
       const id = this.one("INSERT INTO messages(room,user,ts,kind,body) VALUES(?,?,?,?,?) RETURNING id", where, me.id, Date.now(), kind, data).id;
       const sent = this.message(this.one("SELECT * FROM messages WHERE id=?", id));
       this.run("INSERT OR REPLACE INTO reads VALUES(?,?,?)", me.id, where, id);
+      // A call to watch together rings the bell as well.
+      if (to && kind === "ask") {
+        this.run("DELETE FROM notices WHERE user=? AND kind IN ('room','join') AND json_extract(data,'$.user')=?", to, me.id);
+        if (sent.body.want === "join" || sent.body.invite) this.notify(to, sent.body.want === "join" ? "join" : "room", { user: me.id, title: sent.body.title, invite: sent.body.invite, message: sent.id });
+      }
       if (to) this.tell([me.id, to], { t: "message", message: sent });
       else this.ctx.waitUntil(this.room(where).relay({ t: "message", message: sent }));
       if (where.startsWith("party:")) this.run("DELETE FROM messages WHERE room LIKE 'party:%' AND ts<?", Date.now() - 2 * 864e5);
@@ -651,6 +744,22 @@ export class Hub extends DurableObject {
     plugins() { return { plugins: this.all("SELECT name,title,version,hash,sig,ts FROM plugins ORDER BY name") }; },
     plugin({ name }) { const p = this.one("SELECT name,hash,sig,code FROM plugins WHERE name=?", String(name ?? "")); need(p, "That plugin isn't here any more", 404); return p; },
 
+    /** Descriptions in Portuguese: from TMDB when there is a key for it, and translated here otherwise. */
+    async words({ items }, me) {
+      need(Array.isArray(items) && items.length <= 30, "Too many at once");
+      this.slow(`words:${me.id}`, 600);
+      const out = await Promise.all(items.map(async (one) => {
+        const en = typeof one?.text === "string" ? one.text.trim().slice(0, 2000) : "";
+        if (!en) return null;
+        const id = /^tt\d{5,10}$/.test(one.id ?? "") ? one.id : null, type = one.type === "series" ? "series" : "movie";
+        const spot = id && Number.isSafeInteger(one.season) && Number.isSafeInteger(one.episode) ? `${one.season}:${one.episode}:${one.part === "name" ? "name" : "text"}` : "";
+        if (id && this.config("tmdb")) try { const found = await this.tmdb(id, type, spot); if (found) return found; } catch (error) { console.warn("tmdb", error.message); }
+        // A machine makes a mess of the names of episodes.
+        return one.part === "name" ? null : this.translated(en);
+      }));
+      return { words: out };
+    },
+
     // The bell
     notices(_, me) { return { notices: this.all("SELECT * FROM notices WHERE user=? ORDER BY id DESC LIMIT 60", me.id).map((n) => ({ ...n, data: JSON.parse(n.data) })) }; },
     noticesRead(_, me) { this.run("UPDATE notices SET read=1 WHERE user=? AND read=0", me.id); },
@@ -720,12 +829,12 @@ export class Hub extends DurableObject {
       this.tell(null, { t: "people" });
     },
     adminConfig({ set }, me) {
-      for (const key of ["giphy", "klipy", "discord"]) if (set && key in set) {
-        need(set[key] === null || typeof set[key] === "string" && /^[\w-]{8,200}$/.test(set[key].trim()), "That key doesn't look right");
+      for (const key of ["giphy", "klipy", "tmdb", "discord"]) if (set && key in set) {
+        need(set[key] === null || typeof set[key] === "string" && /^[\w.-]{8,400}$/.test(set[key].trim()), "That key doesn't look right");
         this.run("INSERT OR REPLACE INTO config VALUES(?,?)", key, set[key] ? set[key].trim() : null);
       }
       if (set && "addons" in set) this.run("INSERT OR REPLACE INTO config VALUES('addons',?)", set.addons ? this.addonsOf(me.id)?.value ?? null : null);
-      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), discord: this.config("discord"), addons: this.config("addons") ? JSON.parse(this.config("addons")).map((a) => a.manifest?.name) : null };
+      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), tmdb: Boolean(this.config("tmdb")), discord: this.config("discord"), addons: this.config("addons") ? JSON.parse(this.config("addons")).map((a) => a.manifest?.name) : null };
     },
     async adminPluginPush({ name, title, version, code: source, sig }) {
       need(/^[\w][\w .()\[\]-]{0,80}\.plugin\.js$/.test(name ?? ""), "That file name can't be used");
@@ -735,6 +844,40 @@ export class Hub extends DurableObject {
       this.tell(null, { t: "plugins" });
     },
     adminPluginOff({ name }) { this.run("DELETE FROM plugins WHERE name=?", String(name ?? "")); this.tell(null, { t: "plugins" }); },
+    /** What was sent out, newest first. */
+    adminReleases() {
+      return { releases: this.all("SELECT build,version,app,channel,manifest,ts,off FROM releases ORDER BY build DESC LIMIT 30").map(({ manifest, ...r }) => ({ ...r, notes: JSON.parse(new TextDecoder().decode(manifest)).notes ?? null })), installer: JSON.parse(this.config("installer") ?? "null")?.about ?? null };
+    },
+    async adminRelease({ manifest, sig, files, channel }) {
+      need(B64.test(manifest ?? "") && B64.test(sig ?? "") && files && typeof files === "object", "That update isn't signed");
+      const raw = bytesOf(manifest);
+      let m;
+      try { m = JSON.parse(new TextDecoder().decode(raw)); } catch { need(false, "That update can't be read"); }
+      need(Number.isSafeInteger(m.build) && m.build > 0 && Number.isSafeInteger(m.app), "That update can't be read");
+      need(m.build > (this.one("SELECT MAX(build) n FROM releases").n ?? 0), "A newer version was sent already");
+      const names = Object.keys(m.files ?? {});
+      need(names.length && names.length <= 60 && names.every((n) => /^[A-Za-z0-9][\w.-]{0,80}$/.test(n) && B64.test(files[n] ?? "")), "Some files of that update are missing");
+      const all = await Promise.all(names.map(async (n) => { const data = bytesOf(files[n]); need(hex(await crypto.subtle.digest("SHA-256", data)) === m.files[n], `${n} was changed on the way`); need(data.byteLength < 1.9e6, `${n} is too big`); return [n, data]; }));
+      for (const [n, data] of all) this.run("INSERT OR REPLACE INTO release_files VALUES(?,?,?)", m.build, n, data);
+      this.run("INSERT INTO releases(build,version,app,channel,manifest,sig,ts) VALUES(?,?,?,?,?,?,?)", m.build, String(m.version ?? "").slice(0, 20), m.app, channel === "beta" ? "beta" : "stable", raw, bytesOf(sig), Date.now());
+      this.run("DELETE FROM release_files WHERE build NOT IN (SELECT build FROM releases ORDER BY build DESC LIMIT 5)");
+      this.tell(null, { t: "update" });
+    },
+    /** From the early testers to everyone, or back out of the way. */
+    adminReleaseSet({ build, channel, off }) {
+      const r = this.one("SELECT * FROM releases WHERE build=?", Number(build));
+      need(r, "That version isn't here any more", 404);
+      if (channel) this.run("UPDATE releases SET channel=? WHERE build=?", channel === "beta" ? "beta" : "stable", r.build);
+      if (off !== undefined) this.run("UPDATE releases SET off=? WHERE build=?", off ? 1 : 0, r.build);
+      this.tell(null, { t: "update" });
+    },
+    /** The whole app, for what the small updates can't change. Only its address is kept here. */
+    adminInstaller({ data, sig }) {
+      need(B64.test(data ?? "") && B64.test(sig ?? "") && data.length < 20000, "That isn't signed");
+      const about = JSON.parse(new TextDecoder().decode(bytesOf(data)));
+      this.run("INSERT OR REPLACE INTO config VALUES('installer',?)", JSON.stringify({ data, sig, about: { version: String(about.version ?? ""), app: Number(about.app) || 0 } }));
+      this.tell(null, { t: "update" });
+    },
     adminReports() { return { reports: this.all("SELECT * FROM reports ORDER BY id DESC LIMIT 100") }; },
     adminReportDone({ id }) { this.run("DELETE FROM reports WHERE id=?", Number(id)); }
   };
