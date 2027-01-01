@@ -94,6 +94,54 @@ assert.equal((await call("friendAdd", { token: dan.token, username: "ana" })).wa
 assert.equal((await call("friendAdd", { token: ana.token, username: "@Dan" })).waiting, false);
 assert.equal((await call("people", { token: dan.token })).people.find((p) => p.id === ana.me.id).friend, true); ok("friends again when both want it");
 
+// Watching together
+const roomCode = "ABCDEFGH23", id24 = async (c) => Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`esky:${c}`))).toString("hex").slice(0, 24);
+const rid = await id24(roomCode);
+const enter = (token, c, id, make = "") => new Promise((done, fail) => {
+  const ws = new WebSocket(`${B.replace("http", "ws")}/v1/room/${id}`, ["esky", token, c, ...make ? [make] : []]), got = [], one = { ws, got, room: null, say: (m2) => ws.send(JSON.stringify(m2)) };
+  one.until = async (f, name = "") => { for (let i = 0; i < 100; i += 1) { if (one.room && f(one.room)) return one.room; await new Promise((r) => setTimeout(r, 30)); } throw new Error(`room never ${name || f}: ${JSON.stringify(one.room)}`); };
+  one.wait = async (t) => { for (let i = 0; i < 100; i += 1) { const x = got.find((y) => y.t === t); if (x) { got.splice(got.indexOf(x), 1); return x; } await new Promise((r) => setTimeout(r, 30)); } throw new Error(`no ${t}`); };
+  ws.onmessage = (e) => { const x = JSON.parse(e.data); if (x.t === "room") one.room = x.room; got.push(x); };
+  ws.onopen = () => done(one); ws.onerror = () => fail(new Error("refused"));
+});
+await assert.rejects(enter("0".repeat(64), roomCode, rid, "make")); await assert.rejects(enter(ana.token, "WRONGCODE2", rid)); ok("rooms are for accounts that know the code");
+assert.equal((await (await enter(ana.token, roomCode, rid)).wait("gone")).t, "gone"); ok("a code alone opens no room");
+const H = await enter(dan.token, roomCode, rid, "make"); await H.until((r) => r.people.length === 1);
+const G = await enter(ana.token, roomCode, rid); await G.until((r) => r.people.length === 2); assert.equal(G.room.host, dan.me.id);
+assert.equal(G.room.people.find((p) => p.id === ana.me.id).name, "Ana"); ok("everybody goes by the name of their account");
+G.say({ t: "title", title: { id: "tt7", type: "movie", name: "Seven" }, video: "tt7" }); await G.wait("no"); assert.equal(H.room.title, null); ok("a guest can't choose what plays unless the host says so");
+H.say({ t: "title", title: { id: "tt7", type: "movie", name: "Seven" }, video: "tt7", pos: 30, file: { hash: "a".repeat(40), index: 1 } });
+await G.until((r) => r.title?.video === "tt7"); assert.ok(G.room.hold); assert.equal(G.room.title.file.hash, "a".repeat(40));
+H.say({ t: "me", video: "tt7", ready: true, rev: H.room.rev, rtt: 40 }); await new Promise((r) => setTimeout(r, 200)); assert.ok(G.room.hold, "waits"); assert.deepEqual(H.room.hold.for, [ana.me.id]);
+G.say({ t: "me", video: "tt7", ready: true, rev: G.room.rev, rtt: 90 }); await H.until((r) => !r.hold && r.want === "play"); await G.until((r) => !r.hold);
+assert.equal(H.room.at, G.room.at); assert.ok(H.room.at > H.room.now); assert.equal(H.room.pos, 30); ok("nobody starts before everybody is ready, and then at the same moment");
+await new Promise((r) => setTimeout(r, 400));
+G.say({ t: "pause", pos: 30.4 }); await H.until((r) => r.want === "pause"); assert.equal(H.room.pos, 30.4); assert.equal(H.room.by, ana.me.id);
+H.say({ t: "may", user: ana.me.id, may: { pause: false, chat: false, choose: true } }); await G.until((r) => r.people.find((p) => p.id === ana.me.id).may?.pause === false);
+G.got.length = 0; G.say({ t: "play", pos: 30.4 }); assert.equal((await G.wait("no")).what, "pause"); assert.equal(H.room.want, "pause");
+G.say({ t: "may", user: ana.me.id, may: { pause: true } }); G.say({ t: "kick", user: dan.me.id }); await new Promise((r) => setTimeout(r, 200)); assert.equal(H.room.people.length, 2); assert.equal(H.room.people[1].may.pause, false); ok("the host decides what each guest may do, and guests can't");
+assert.equal((await call("send", { token: ana.token, room: `party:${rid}`, kind: "text", body: { text: "oi" } })).status, 403);
+await call("send", { token: dan.token, room: `party:${rid}`, kind: "text", body: { text: "oi" } }); assert.equal((await G.wait("message")).message.body.text, "oi");
+assert.equal((await call("messages", { token: bob.token, room: `party:${rid}` })).status, 403); ok("the room's chat follows its rules and stays inside");
+H.say({ t: "play", pos: 30.4 }); await G.until((r) => r.want === "play" && !r.hold); await new Promise((r) => setTimeout(r, 300));
+G.say({ t: "me", video: "tt7", ready: true, stall: true, rtt: 90 }); await H.until((r) => r.hold?.for.includes(ana.me.id)); assert.ok(H.room.pos > 30.4);
+G.say({ t: "me", video: "tt7", ready: true, stall: false, rtt: 90 }); await H.until((r) => !r.hold); ok("when somebody's picture runs dry the others wait");
+H.say({ t: "seek", pos: 600 }); await G.until((r) => r.hold && r.pos === 600); const rev = G.room.rev;
+G.say({ t: "me", video: "tt7", ready: true, rev: rev - 1 }); H.say({ t: "me", video: "tt7", ready: true, rev }); await new Promise((r) => setTimeout(r, 200)); assert.ok(H.room.hold, "an answer from before the jump doesn't count");
+G.say({ t: "me", video: "tt7", ready: true, rev }); await H.until((r) => !r.hold && r.want === "play"); ok("jumps wait for everybody too");
+H.say({ t: "set", locked: true }); await G.until((r) => r.locked); assert.match((await (await enter(bob.token, roomCode, rid)).wait("gone")).why, /locked/); H.say({ t: "set", locked: false });
+const K = await enter(bob.token, roomCode, rid); await K.until((r) => r.people.length === 3); H.say({ t: "kick", user: bobU.id }); await K.wait("gone"); assert.match((await (await enter(bob.token, roomCode, rid)).wait("gone")).why, /removed/); ok("locked rooms and removed guests stay that way");
+H.say({ t: "clock", a: 5 }); assert.ok(Math.abs((await H.wait("clock")).b - Date.now()) < 50);
+H.say({ t: "leave" }); await G.until((r) => r.host === ana.me.id && r.people.length === 1); G.say({ t: "close" }); await G.wait("gone"); ok("the room passes on to who stays");
+
+// The calendar and the plugins
+const cal = await call("calendar", { token: ana.token }); assert.match(cal.path, /^\/calendar\/[0-9a-f]{40}\.ics$/); assert.equal((await call("calendar", { token: ana.token })).path, cal.path);
+const file = await fetch(B + cal.path); assert.equal(file.status, 200); assert.match(await file.text(), /^BEGIN:VCALENDAR\r\n/); assert.equal((await fetch(`${B}/calendar/${"0".repeat(40)}.ics`)).status, 404);
+assert.notEqual((await call("calendar", { token: ana.token, fresh: true })).path, cal.path); assert.equal((await fetch(B + cal.path)).status, 404); ok("a calendar has a secret address that can be changed");
+const plug = { name: "x.plugin.js", title: "X", version: "1", code: "console.log(1)", sig: "A".repeat(88) };
+assert.equal((await call("adminPluginPush", { ...plug, token: ana.token })).status, 403); await call("adminPluginPush", { ...plug, token: dan.token }); assert.equal((await call("plugins", { token: ana.token })).plugins[0].name, "x.plugin.js"); assert.equal((await call("plugin", { token: ana.token, name: "x.plugin.js" })).code, plug.code);
+await call("adminPluginOff", { token: dan.token, name: "x.plugin.js" }); assert.equal((await call("plugins", { token: ana.token })).plugins.length, 0); ok("only the owner sends plugins");
+
 // The dashboard
 D.ws.send(JSON.stringify({ t: "ping", ms: 42, v: "1.5.0" })); await new Promise((r) => setTimeout(r, 200));
 look = await call("adminOverview", { token: dan.token }); const mine = look.people.find((p) => p.username === "dan"); assert.ok(mine.sessions.some((s) => s.online && s.ms === 42 && s.version === "1.5.0"));

@@ -1,6 +1,9 @@
 // The eskyflix server: accounts, sync between devices, friends and everything they share.
 // One Durable Object keeps it all in its own SQLite database, so it fits Cloudflare's free plan.
 import { DurableObject } from "cloudflare:workers";
+import { Room } from "./room.js";
+import { ICON } from "./icon.js";
+export { Room };
 
 const VERSION = 1;
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*", "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Max-Age": "86400" };
@@ -13,13 +16,64 @@ export default {
     if (pathname === "/") return page("eskyflix", "The server is running.");
     const invite = pathname.match(/^\/i\/([A-Z0-9]{8})$/);
     if (invite) return page("You're invited to eskyflix", "Open eskyflix, choose <b>I have a code</b> and type it in:", invite[1]);
+    if (pathname === "/icon.png") return new Response(Uint8Array.from(atob(ICON), (c) => c.charCodeAt(0)), { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=604800", ...CORS } });
+    const calendar = pathname.match(/^\/calendar\/([0-9a-f]{40})\.ics$/);
+    if (calendar) return calendarOf(hub(env), calendar[1]);
+    const room = pathname.match(/^\/v1\/room\/([0-9a-f]{24})$/);
+    if (room) return enterRoom(request, env, room[1]);
     if (!pathname.startsWith("/api/") && !pathname.startsWith("/v1/")) return json({ error: "Not found" }, 404);
     // Where a session is from, roughly, as Cloudflare sees it. Nobody can send their own.
     const inside = new Request(request);
     inside.headers.set("X-Esky-Country", String(request.cf?.country ?? "").slice(0, 2));
-    return env.HUB.get(env.HUB.idFromName("main")).fetch(inside);
+    return hub(env).fetch(inside);
   }
 };
+const hub = (env) => env.HUB.get(env.HUB.idFromName("main"));
+const roomOf = (env, id, where) => env.ROOM.get(env.ROOM.idFromName(id), where ? { locationHint: where } : undefined);
+const NEAR = { EU: "weur", NA: "enam", SA: "sam", AS: "apac", OC: "oc", AF: "afr" };
+const roomId = async (code) => (await sha(`esky:${code}`)).slice(0, 24);
+/** Only people with an account get to a room's door, and they have to know its code. */
+async function enterRoom(request, env, id) {
+  if (request.headers.get("Upgrade") !== "websocket") return json({ error: "Use a WebSocket" }, 426);
+  const [, token, code = "", make = ""] = (request.headers.get("Sec-WebSocket-Protocol") ?? "").split(",").map((s) => s.trim());
+  const me = await hub(env).passOf(token);
+  if (!me) return json({ error: "Sign in again" }, 401);
+  if (!/^[A-Z0-9]{10}$/.test(code) || await roomId(code) !== id) return json({ error: "That room code isn't right" }, 403);
+  const inside = new Request(request);
+  inside.headers.set("X-Esky-User", encodeURIComponent(JSON.stringify(me)));
+  inside.headers.set("X-Esky-Code", code);
+  inside.headers.set("X-Esky-Make", make === "make" ? "1" : "0");
+  inside.headers.delete("Sec-WebSocket-Protocol");
+  return roomOf(env, id, NEAR[request.cf?.continent]).fetch(inside);
+}
+
+// ---------- The calendar other apps subscribe to ----------
+const ics = (v) => String(v ?? "").replace(/\\/g, "\\\\").replace(/[\r\n]+/g, " ").replace(/([,;])/g, "\\$1");
+/** Lines over 75 bytes are folded, or strict calendars refuse the file. */
+function fold(line) {
+  const out = [];
+  let now = "", size = 0;
+  for (const c of line) { const n = new TextEncoder().encode(c).length; if (size + n > 73) { out.push(now); now = " "; size = 1; } now += c; size += n; }
+  return [...out, now].join("\r\n");
+}
+async function calendarOf(hubs, key) {
+  const shows = await hubs.showsOf(key);
+  if (!shows) return new Response("Not found", { status: 404 });
+  const groups = [];
+  for (let i = 0; i < shows.length && groups.length < 10; i += 50) groups.push(shows.slice(i, i + 50));
+  const found = (await Promise.all(groups.map(async (ids) => { try { const r = await fetch(`https://v3-cinemeta.strem.io/catalog/series/calendar-videos/calendarVideosIds=${ids.map(encodeURIComponent).join(",")}.json`, { signal: AbortSignal.timeout(12e3), cf: { cacheTtl: 3600 } }); return (await r.json()).metasDetailed ?? []; } catch { return null; } }))).flat();
+  // A calendar that gets an error keeps what it has; one that gets an empty file forgets it.
+  if (found.length && found.every((one) => one === null)) return new Response("Try again later", { status: 503, headers: { "Retry-After": "3600" } });
+  const from = Date.now() - 30 * 864e5, to = Date.now() + 200 * 864e5, two = (n) => String(n).padStart(2, "0");
+  const stamp = (ms) => new Date(ms).toISOString().replace(/[-:]|\.\d+/g, "");
+  const events = found.filter(Boolean).flatMap((m) => (m.videos ?? []).map((v) => ({ m, v, at: Date.parse(v.released ?? v.firstAired) })).filter(({ at }) => at > from && at < to)).sort((a, b) => a.at - b.at).slice(0, 2000);
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//eskyflix//Calendar//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:eskyflix", "X-APPLE-CALENDAR-COLOR:#FD285A", "REFRESH-INTERVAL;VALUE=DURATION:PT6H", "X-PUBLISHED-TTL:PT6H",
+    ...events.flatMap(({ m, v, at }) => {
+      const season = v.season, episode = v.episode ?? v.number, name = v.name ?? v.title ?? "";
+      return ["BEGIN:VEVENT", `UID:${ics(v.id)}@eskyflix`, `DTSTAMP:${stamp(Date.now())}`, `DTSTART:${stamp(at)}`, `DTEND:${stamp(at + 36e5)}`, `SUMMARY:${ics(`${m.name}${season != null && episode != null ? ` S${two(season)}E${two(episode)}` : ""}`)}`, `DESCRIPTION:${ics(name)}`, "TRANSP:TRANSPARENT", "END:VEVENT"];
+    }), "END:VCALENDAR"];
+  return new Response(lines.map(fold).join("\r\n") + "\r\n", { headers: { "Content-Type": "text/calendar; charset=utf-8", "Content-Disposition": "inline; filename=eskyflix.ics", "Cache-Control": "private, max-age=3600" } });
+}
 
 function page(title, text, code = "") {
   return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex"><title>${title}</title>
@@ -89,11 +143,13 @@ export class Hub extends DurableObject {
       CREATE INDEX IF NOT EXISTS notices_user ON notices(user,id);
       CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, user TEXT, ts INTEGER, text TEXT, info TEXT, done INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS friends(user TEXT, other TEXT, nick TEXT, muted INTEGER DEFAULT 0, off INTEGER DEFAULT 0, PRIMARY KEY(user,other)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS plugins(name TEXT PRIMARY KEY, title TEXT, version TEXT, hash TEXT, sig TEXT, code TEXT, ts INTEGER) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
     `);
     // An invite is kept for good once used: it says which account came from it.
     for (const column of ["usedAt INTEGER", "note TEXT", "account TEXT", "off INTEGER DEFAULT 0"]) this.grow("invites", column);
     this.grow("sessions", "country TEXT");
+    this.grow("users", "calendar TEXT");
   }
   /** Adds a column to a table of an older version. */
   grow(table, column) { try { this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`); } catch { /* it is there */ } }
@@ -130,6 +186,15 @@ export class Hub extends DurableObject {
       // Stremio's core reads errors from a 200 answer.
       return url.pathname.startsWith("/api/") ? json({ error: { message, code: error.status === 401 ? 1 : 2 } }) : json({ error: message }, error.status ?? 500);
     }
+  }
+
+  // ---------- Asked by the worker itself ----------
+  async passOf(token) { try { const u = await this.who(token); return { id: u.id, name: u.name, color: u.color }; } catch { return null; } }
+  /** The shows behind a calendar's address, or null if nobody has it. */
+  showsOf(key) {
+    const u = this.one("SELECT id FROM users WHERE calendar=?", key);
+    if (!u) return null;
+    return this.all("SELECT data FROM library WHERE user=? ORDER BY mtime DESC", u.id).map((r) => JSON.parse(r.data)).filter((i) => i.type === "series" && /^tt\d+$/.test(i._id) && (!i.removed || i.temp)).map((i) => i._id).slice(0, 500);
   }
 
   // ---------- Accounts ----------
@@ -271,7 +336,7 @@ export class Hub extends DurableObject {
 
   // ---------- Before signing in ----------
   open = {
-    async hello() { return { version: VERSION, empty: !this.one("SELECT 1 FROM users") }; },
+    async hello() { return { version: VERSION, empty: !this.one("SELECT 1 FROM users"), discord: this.config("discord") }; },
     async join({ invite, username, key, name, device }, request) {
       const first = !this.one("SELECT 1 FROM users");
       const from = request.headers.get("CF-Connecting-IP") ?? "-";
@@ -339,8 +404,6 @@ export class Hub extends DurableObject {
       const note = { t: "watching", user: at.user, device: at.device, s: at.s, w };
       if (this.isHidden(at.user)) this.tell([at.user], note, at.s);
       else this.tell(this.circle(at.user), note, at.s);
-    } else if (m.t === "react" && typeof m.room === "string" && /^party:/.test(m.room)) {
-      this.tell(this.inRoom(m.room), { t: "react", room: m.room, user: at.user, e: String(m.e ?? "").slice(0, 8) }, at.s);
     } else if (m.t === "ping") {
       // How long the last answer took, measured by the app itself.
       ws.serializeAttachment({ ...at, ms: Math.max(0, Math.min(60000, Math.round(Number(m.ms)) || 0)), v: String(m.v ?? "").slice(0, 12) });
@@ -358,7 +421,7 @@ export class Hub extends DurableObject {
     if (!left) this.tell(null, { t: "online", user: at.user, on: false });
   }
   webSocketError(ws) { return this.webSocketClose(ws); }
-  inRoom(room) { return [...new Set(this.sockets().filter((s) => s.w?.room && `party:${s.w.room}` === room).map((s) => s.user))]; }
+  room(party) { return roomOf(this.env, party.slice(6)); }
   log(user, w, seconds, genres, hour) {
     const today = day(Date.now());
     const old = this.one("SELECT seconds,hours FROM watched WHERE user=? AND day=? AND id=?", user, today, w.id);
@@ -386,7 +449,7 @@ export class Hub extends DurableObject {
   }
   friend(id) { const u = this.one("SELECT * FROM users WHERE id=?", String(id ?? "")); need(u, "That person isn't here any more", 404); return u; }
   dm(a, b) { return `dm:${[a, b].sort().join(":")}`; }
-  mayRead(room, me) { return typeof room === "string" && (/^party:[\w.-]{4,80}$/.test(room) || room.startsWith("dm:") && room.slice(3).split(":").includes(me.id)); }
+  mayRead(room, me) { return typeof room === "string" && (/^party:[0-9a-f]{24}$/.test(room) || room.startsWith("dm:") && room.slice(3).split(":").includes(me.id)); }
   message(r) { return { id: r.id, room: r.room, user: r.user, ts: r.ts, kind: r.kind, body: JSON.parse(r.body) }; }
   mine(list, me) { const row = this.one("SELECT l.* FROM lists l JOIN list_people p ON p.list=l.id WHERE l.id=? AND p.user=?", String(list ?? ""), me.id); need(row, "That list isn't here any more", 404); return row; }
   listPeople(list) { return this.all("SELECT user FROM list_people WHERE list=?", list).map((r) => r.user); }
@@ -454,15 +517,17 @@ export class Hub extends DurableObject {
     upload({ library, addons, ifEmpty }, me) { if (Array.isArray(addons) && addons.length && !(ifEmpty && this.addonsOf(me.id))) this.put(me.id, "addons", addons.slice(0, 200)); return { saved: this.putLibrary(me.id, library ?? [], me.token.slice(0, 16)) }; },
 
     // Messages
-    messages({ room, before }, me) {
+    async messages({ room, before }, me) {
       need(this.mayRead(room, me), "You can't read that", 403);
+      if (room.startsWith("party:")) need(await this.room(room).may(me.id, "read"), "You're not in that room", 403);
       return { messages: this.all("SELECT * FROM messages WHERE room=? AND id<? ORDER BY id DESC LIMIT 60", room, Number(before) || Number.MAX_SAFE_INTEGER).reverse().map((r) => this.message(r)) };
     },
-    send({ to, room, kind, body }, me) {
+    async send({ to, room, kind, body }, me) {
       const where = to ? this.dm(me.id, this.close(me, to).id) : room;
       need(this.mayRead(where, me), "You can't write there", 403);
       need(to || where.startsWith("party:"), "You can't write there", 403);
       this.slow(`send:${me.id}`, 400);
+      if (!to) need(await this.room(where).may(me.id, "chat"), "The host turned off messages for you", 403);
       const shapes = {
         text: () => ({ text: text(body?.text, 2000, "Message") }),
         gif: () => { const ok = (u) => typeof u === "string" && /^https:\/\/([\w-]+\.)*(giphy\.com|klipy\.com|klipy\.co)\//.test(u) && u.length < 1000; need(ok(body?.url), "That GIF can't be sent"); return { url: body.url, w: Number(body.w) || 200, h: Number(body.h) || 150, from: body.from === "klipy" ? "klipy" : "giphy" }; },
@@ -474,7 +539,8 @@ export class Hub extends DurableObject {
       const id = this.one("INSERT INTO messages(room,user,ts,kind,body) VALUES(?,?,?,?,?) RETURNING id", where, me.id, Date.now(), kind, data).id;
       const sent = this.message(this.one("SELECT * FROM messages WHERE id=?", id));
       this.run("INSERT OR REPLACE INTO reads VALUES(?,?,?)", me.id, where, id);
-      this.tell(to ? [me.id, to] : this.inRoom(where), { t: "message", message: sent });
+      if (to) this.tell([me.id, to], { t: "message", message: sent });
+      else this.ctx.waitUntil(this.room(where).relay({ t: "message", message: sent }));
       if (where.startsWith("party:")) this.run("DELETE FROM messages WHERE room LIKE 'party:%' AND ts<?", Date.now() - 2 * 864e5);
       return sent;
     },
@@ -482,7 +548,9 @@ export class Hub extends DurableObject {
       const row = this.one("SELECT * FROM messages WHERE id=? AND user=?", Number(id), me.id);
       need(row, "That message isn't here any more", 404);
       this.run("DELETE FROM messages WHERE id=?", row.id);
-      this.tell(row.room.startsWith("dm:") ? row.room.slice(3).split(":") : this.inRoom(row.room), { t: "unsent", id: row.id, room: row.room });
+      const gone = { t: "unsent", id: row.id, room: row.room };
+      if (row.room.startsWith("dm:")) this.tell(row.room.slice(3).split(":"), gone);
+      else this.ctx.waitUntil(this.room(row.room).relay(gone));
     },
     read({ room, last }, me) { need(this.mayRead(room, me), "You can't read that", 403); this.run("INSERT OR REPLACE INTO reads VALUES(?,?,?)", me.id, room, Number(last) || 0); },
     async gifs({ q }, me) {
@@ -572,6 +640,17 @@ export class Hub extends DurableObject {
       return { year: y, rows, others: others.filter((o) => !this.isHidden(o.user) || o.user === me.id), twins: twins.filter((o) => !this.isHidden(o.user)) };
     },
 
+    /** The address of this account's calendar. `fresh` makes a new one, and the old one stops working. */
+    calendar({ fresh }, me) {
+      let key = this.one("SELECT calendar FROM users WHERE id=?", me.id).calendar;
+      if (!key || fresh) this.run("UPDATE users SET calendar=? WHERE id=?", key = random(20), me.id);
+      return { path: `/calendar/${key}.ics`, shows: this.showsOf(key).length };
+    },
+
+    // Plugins the owner sends to everybody. The apps only run what the owner's own key has signed.
+    plugins() { return { plugins: this.all("SELECT name,title,version,hash,sig,ts FROM plugins ORDER BY name") }; },
+    plugin({ name }) { const p = this.one("SELECT name,hash,sig,code FROM plugins WHERE name=?", String(name ?? "")); need(p, "That plugin isn't here any more", 404); return p; },
+
     // The bell
     notices(_, me) { return { notices: this.all("SELECT * FROM notices WHERE user=? ORDER BY id DESC LIMIT 60", me.id).map((n) => ({ ...n, data: JSON.parse(n.data) })) }; },
     noticesRead(_, me) { this.run("UPDATE notices SET read=1 WHERE user=? AND read=0", me.id); },
@@ -641,13 +720,21 @@ export class Hub extends DurableObject {
       this.tell(null, { t: "people" });
     },
     adminConfig({ set }, me) {
-      for (const key of ["giphy", "klipy"]) if (set && key in set) {
+      for (const key of ["giphy", "klipy", "discord"]) if (set && key in set) {
         need(set[key] === null || typeof set[key] === "string" && /^[\w-]{8,200}$/.test(set[key].trim()), "That key doesn't look right");
         this.run("INSERT OR REPLACE INTO config VALUES(?,?)", key, set[key] ? set[key].trim() : null);
       }
       if (set && "addons" in set) this.run("INSERT OR REPLACE INTO config VALUES('addons',?)", set.addons ? this.addonsOf(me.id)?.value ?? null : null);
-      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), addons: this.config("addons") ? JSON.parse(this.config("addons")).map((a) => a.manifest?.name) : null };
+      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), discord: this.config("discord"), addons: this.config("addons") ? JSON.parse(this.config("addons")).map((a) => a.manifest?.name) : null };
     },
+    async adminPluginPush({ name, title, version, code: source, sig }) {
+      need(/^[\w][\w .()\[\]-]{0,80}\.plugin\.js$/.test(name ?? ""), "That file name can't be used");
+      need(typeof source === "string" && source.length > 0 && source.length < 1.6e6, "That plugin is too big to send");
+      need(typeof sig === "string" && /^[A-Za-z0-9+/=]{80,100}$/.test(sig), "That plugin isn't signed");
+      this.run("INSERT OR REPLACE INTO plugins VALUES(?,?,?,?,?,?,?)", name, String(title ?? name).slice(0, 80), String(version ?? "").slice(0, 20), await sha(source), sig, source, Date.now());
+      this.tell(null, { t: "plugins" });
+    },
+    adminPluginOff({ name }) { this.run("DELETE FROM plugins WHERE name=?", String(name ?? "")); this.tell(null, { t: "plugins" }); },
     adminReports() { return { reports: this.all("SELECT * FROM reports ORDER BY id DESC LIMIT 100") }; },
     adminReportDone({ id }) { this.run("DELETE FROM reports WHERE id=?", Number(id)); }
   };
