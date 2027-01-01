@@ -1,0 +1,566 @@
+// The eskyflix server: accounts, sync between devices, friends and everything they share.
+// One Durable Object keeps it all in its own SQLite database, so it fits Cloudflare's free plan.
+import { DurableObject } from "cloudflare:workers";
+
+const VERSION = 1;
+const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*", "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Max-Age": "86400" };
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" } });
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    const { pathname } = new URL(request.url);
+    if (pathname === "/") return page("eskyflix", "The server is running.");
+    const invite = pathname.match(/^\/i\/([A-Z0-9]{8})$/);
+    if (invite) return page("You're invited to eskyflix", "Open eskyflix, choose <b>I have an invite</b> and type this code:", invite[1]);
+    if (!pathname.startsWith("/api/") && !pathname.startsWith("/v1/")) return json({ error: "Not found" }, 404);
+    return env.HUB.get(env.HUB.idFromName("main")).fetch(request);
+  }
+};
+
+function page(title, text, code = "") {
+  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex"><title>${title}</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(120% 90% at 50% 0,#2a1219,#121014 48%,#0b0b0f);color:#f5f5f7;font:17px/1.5 -apple-system,Inter,system-ui,sans-serif;text-align:center}main{padding:32px;max-width:420px}h1{font-size:30px;letter-spacing:-.03em;margin:0 0 10px}p{color:#ebebf5b0;margin:0}b{color:#fff}code{display:block;margin:26px 0 0;padding:18px;border-radius:18px;background:#ffffff14;font:600 30px/1 ui-monospace,Menlo,monospace;letter-spacing:.16em;user-select:all}</style>
+<main><h1>${title}</h1><p>${text}</p>${code && `<code>${code}</code>`}</main>`, { headers: { "Content-Type": "text/html;charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'", "Referrer-Policy": "no-referrer" } });
+}
+
+class Refused extends Error {
+  constructor(message, status = 400) { super(message); this.status = status; }
+}
+const need = (ok, message, status) => { if (!ok) throw new Refused(message, status); };
+const text = (value, max, name = "Text") => {
+  const clean = typeof value === "string" ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").trim() : "";
+  need(clean, `${name} is missing`);
+  need(clean.length <= max, `${name} is too long`);
+  return clean;
+};
+const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const random = (bytes = 16) => hex(crypto.getRandomValues(new Uint8Array(bytes)));
+const sha = async (value) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const code = (n = 8) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => ALPHABET[b % ALPHABET.length]).join("");
+const same = (a, b) => {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+};
+const USERNAME = /^[a-z0-9][a-z0-9._-]{1,23}$/;
+const KEY = /^[0-9a-f]{64}$/; // what the app makes out of a password; the password itself never leaves the device
+const PHOTO = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const day = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+/** What a title needs to be drawn anywhere. */
+function titleOf(t) {
+  need(t && typeof t === "object", "Title is missing");
+  const url = (v) => typeof v === "string" && /^https:\/\//.test(v) && v.length < 600 ? v : undefined;
+  return { id: text(t.id, 80, "Title"), type: text(t.type, 20, "Type"), name: text(t.name, 200, "Name"), poster: url(t.poster), background: url(t.background), year: typeof t.year === "string" ? t.year.slice(0, 20) : undefined };
+}
+
+export class Hub extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    ctx.blockConcurrencyWhile(async () => this.migrate());
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+  migrate() {
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, hash TEXT NOT NULL, salt TEXT NOT NULL, role TEXT NOT NULL, name TEXT NOT NULL, color TEXT, photo TEXT, pin TEXT, hidden INTEGER DEFAULT 0, created INTEGER NOT NULL, modified INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS docs(user TEXT, key TEXT, value TEXT, modified INTEGER, PRIMARY KEY(user,key)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user TEXT NOT NULL, device TEXT, created INTEGER, seen INTEGER) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS invites(code TEXT PRIMARY KEY, by TEXT, created INTEGER, expires INTEGER, used TEXT) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS library(user TEXT, id TEXT, mtime INTEGER, data TEXT, PRIMARY KEY(user,id)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, room TEXT, user TEXT, ts INTEGER, kind TEXT, body TEXT);
+      CREATE INDEX IF NOT EXISTS messages_room ON messages(room,id);
+      CREATE TABLE IF NOT EXISTS reads(user TEXT, room TEXT, last INTEGER, PRIMARY KEY(user,room)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS lists(id TEXT PRIMARY KEY, name TEXT, owner TEXT, created INTEGER) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS list_people(list TEXT, user TEXT, PRIMARY KEY(list,user)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS list_titles(list TEXT, id TEXT, title TEXT, by TEXT, ts INTEGER, PRIMARY KEY(list,id)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY, title TEXT, user TEXT, ts INTEGER, text TEXT, spoiler INTEGER);
+      CREATE INDEX IF NOT EXISTS comments_title ON comments(title,id);
+      CREATE TABLE IF NOT EXISTS polls(id TEXT PRIMARY KEY, by TEXT, name TEXT, at INTEGER, options TEXT, closed INTEGER DEFAULT 0, created INTEGER) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS votes(poll TEXT, user TEXT, option TEXT, PRIMARY KEY(poll,user)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS watched(user TEXT, day TEXT, id TEXT, seconds INTEGER, title TEXT, hours TEXT, PRIMARY KEY(user,day,id)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, user TEXT, ts INTEGER, kind TEXT, data TEXT, read INTEGER DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS notices_user ON notices(user,id);
+      CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, user TEXT, ts INTEGER, text TEXT, info TEXT, done INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+    `);
+  }
+  all(query, ...args) { return this.sql.exec(query, ...args).toArray(); }
+  one(query, ...args) { return this.all(query, ...args)[0] ?? null; }
+  run(query, ...args) { this.sql.exec(query, ...args); }
+  config(key) { return this.one("SELECT value FROM config WHERE key=?", key)?.value ?? null; }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    try {
+      if (url.pathname === "/v1/live") return await this.live(request);
+      if (url.pathname === "/v1/status") return json({ ok: true, version: VERSION, people: this.one("SELECT COUNT(*) n FROM users").n, online: this.online().size, now: Date.now() });
+      need(request.method === "POST", "Use POST", 405);
+      const raw = await request.text();
+      need(raw.length < 6e6, "That's too big", 413);
+      let body;
+      try { body = JSON.parse(raw || "{}"); } catch { need(false, "Not JSON"); }
+      if (url.pathname.startsWith("/api/")) {
+        const call = this.core[url.pathname.slice(5)];
+        return json(call ? { result: await call.call(this, body, request) } : { result: null, error: { message: "Not available", code: 404 } });
+      }
+      const name = url.pathname.slice(4);
+      const open = Object.hasOwn(this.open, name) ? this.open[name] : null;
+      if (open) return json(await open.call(this, body, request) ?? { ok: true });
+      const call = Object.hasOwn(this.calls, name) ? this.calls[name] : null;
+      need(call, "Not found", 404);
+      const me = await this.who(body.token);
+      if (name.startsWith("admin")) need(me.role === "admin", "Only the owner can do that", 403);
+      return json(await call.call(this, body, me) ?? { ok: true });
+    } catch (error) {
+      if (!(error instanceof Refused)) console.error(url.pathname, error);
+      const message = error instanceof Refused ? error.message : "Something went wrong";
+      // Stremio's core reads errors from a 200 answer.
+      return url.pathname.startsWith("/api/") ? json({ error: { message, code: error.status === 401 ? 1 : 2 } }) : json({ error: message }, error.status ?? 500);
+    }
+  }
+
+  // ---------- Accounts ----------
+  async who(token) {
+    need(typeof token === "string" && token.length === 64, "Sign in again", 401);
+    const hash = await sha(token);
+    const row = this.one("SELECT s.token, s.seen, s.device, u.* FROM sessions s JOIN users u ON u.id=s.user WHERE s.token=?", hash);
+    need(row, "Sign in again", 401);
+    if (Date.now() - row.seen > 36e5) this.run("UPDATE sessions SET seen=? WHERE token=?", Date.now(), hash);
+    return row;
+  }
+  async session(user, device) {
+    const token = random(32);
+    this.run("INSERT INTO sessions VALUES(?,?,?,?,?)", await sha(token), user, String(device ?? "").slice(0, 60), Date.now(), Date.now());
+    return token;
+  }
+  tries = new Map();
+  slow(key, max = 8) {
+    const now = Date.now();
+    const at = this.tries.get(key);
+    const fresh = !at || now > at.until ? { n: 0, until: now + 3e5 } : at;
+    need(fresh.n < max, "Too many tries. Wait a few minutes", 429);
+    fresh.n += 1;
+    this.tries.set(key, fresh);
+    if (this.tries.size > 500) for (const [k, v] of this.tries) if (now > v.until) this.tries.delete(k);
+    return () => this.tries.delete(key);
+  }
+  async check(username, key) {
+    const name = String(username ?? "").trim().toLowerCase();
+    const passed = this.slow(`in:${name}`);
+    const user = this.one("SELECT * FROM users WHERE username=?", name);
+    const hash = await sha(`${user?.salt ?? "-"}:${key}`);
+    need(user && KEY.test(key ?? "") && same(hash, user.hash), "Wrong username or password", 403);
+    passed();
+    return user;
+  }
+  async create({ username, key, name, role = "friend" }) {
+    const login = String(username ?? "").trim().toLowerCase();
+    need(USERNAME.test(login), "Use 2 to 24 letters, numbers, dots or dashes for the username");
+    need(KEY.test(key ?? ""), "Choose a password");
+    need(!this.one("SELECT 1 FROM users WHERE username=?", login), "That username is taken");
+    const id = random(8), salt = random(16), now = Date.now();
+    this.run("INSERT INTO users(id,username,hash,salt,role,name,created,modified) VALUES(?,?,?,?,?,?,?,?)", id, login, await sha(`${salt}:${key}`), salt, role, text(name || username, 24, "Name"), now, now);
+    return this.one("SELECT * FROM users WHERE id=?", id);
+  }
+  person(u) { return { id: u.id, username: u.username, name: u.name, color: u.color, photo: u.photo, role: u.role }; }
+  self(u) {
+    const docs = Object.fromEntries(this.all("SELECT key,value,modified FROM docs WHERE user=? AND key NOT IN ('addons')", u.id).map((d) => [d.key, { value: JSON.parse(d.value), modified: d.modified }]));
+    return { ...this.person(u), pin: u.pin ? JSON.parse(u.pin) : null, hidden: Boolean(u.hidden), docs, modified: u.modified };
+  }
+  /** The shape Stremio's core expects of an account. Paid features stay off: they belong to Stremio. */
+  coreUser(u) {
+    return { _id: u.id, email: u.username, fbId: null, appleId: null, avatar: null, lastModified: new Date(u.modified).toISOString(), dateRegistered: new Date(u.created).toISOString(), trakt: null, premium_expire: null, parent_id: null, gdpr_consent: { tos: true, privacy: true, marketing: false, from: null } };
+  }
+  addonsOf(id) { return this.one("SELECT value,modified FROM docs WHERE user=? AND key='addons'", id) ?? (this.config("addons") ? { value: this.config("addons"), modified: 0 } : null); }
+
+  // ---------- What Stremio's core asks of an account ----------
+  core = {
+    async login({ email, password }) {
+      const user = await this.check(email, password);
+      return { authKey: await this.session(user.id, "eskyflix"), user: this.coreUser(user) };
+    },
+    async loginWithToken({ token }) {
+      const user = await this.who(token);
+      return { authKey: token, user: this.coreUser(user) };
+    },
+    async logout({ authKey }) {
+      if (typeof authKey === "string") this.run("DELETE FROM sessions WHERE token=?", await sha(authKey));
+      return { success: true };
+    },
+    async getUser({ authKey }) { return this.coreUser(await this.who(authKey)); },
+    async saveUser({ authKey }) { await this.who(authKey); return { success: true }; },
+    async addonCollectionGet({ authKey }) {
+      const me = await this.who(authKey);
+      const own = this.addonsOf(me.id);
+      need(own, "No add-ons yet");
+      return { addons: JSON.parse(own.value), lastModified: new Date(own.modified).toISOString() };
+    },
+    async addonCollectionSet({ authKey, addons, addAddon, removeAddon }) {
+      const me = await this.who(authKey);
+      let list = JSON.parse(this.addonsOf(me.id)?.value ?? "[]");
+      if (Array.isArray(addons)) list = addons;
+      else if (addAddon) list = [...list.filter((a) => a.transportUrl !== addAddon.transportUrl), addAddon];
+      else if (removeAddon) list = list.filter((a) => a.transportUrl !== (removeAddon.transportUrl ?? removeAddon));
+      need(list.length <= 200, "Too many add-ons");
+      this.put(me.id, "addons", list);
+      this.tell([me.id], { t: "sync", what: "addons" }, authKey);
+      return { success: true };
+    },
+    async datastoreMeta({ authKey, collection }) {
+      const me = await this.who(authKey);
+      return collection === "libraryItem" ? this.all("SELECT id,mtime FROM library WHERE user=?", me.id).map((r) => [r.id, r.mtime]) : [];
+    },
+    async datastoreGet({ authKey, collection, ids = [], all }) {
+      const me = await this.who(authKey);
+      if (collection !== "libraryItem") return [];
+      if (all) return this.all("SELECT data FROM library WHERE user=?", me.id).map((r) => JSON.parse(r.data));
+      return ids.slice(0, 5000).map((id) => this.one("SELECT data FROM library WHERE user=? AND id=?", me.id, String(id))).filter(Boolean).map((r) => JSON.parse(r.data));
+    },
+    async datastorePut({ authKey, collection, changes = [] }) {
+      const me = await this.who(authKey);
+      if (collection === "libraryItem") this.putLibrary(me.id, changes, authKey);
+      return { success: true };
+    },
+    async events() { return null; },
+    async getModal() { return null; },
+    async getNotification() { return null; }
+  };
+  putLibrary(user, items, from) {
+    need(Array.isArray(items) && items.length <= 20000, "Too many titles");
+    let changed = 0;
+    for (const item of items) {
+      const mtime = Date.parse(item?._mtime), id = item?._id;
+      if (typeof id !== "string" || !id || id.length > 200 || !Number.isFinite(mtime)) continue;
+      const data = JSON.stringify(item);
+      if (data.length > 20000) continue;
+      const old = this.one("SELECT mtime FROM library WHERE user=? AND id=?", user, id);
+      if (old && old.mtime >= mtime) continue;
+      this.run("INSERT OR REPLACE INTO library VALUES(?,?,?,?)", user, id, mtime, data);
+      changed += 1;
+    }
+    if (changed) this.tell([user], { t: "sync", what: "library" }, from);
+    return changed;
+  }
+  put(user, key, value) {
+    const data = JSON.stringify(value);
+    need(data.length < 1.5e6, "That's too big");
+    this.run("INSERT OR REPLACE INTO docs VALUES(?,?,?,?)", user, key, data, Date.now());
+  }
+
+  // ---------- Before signing in ----------
+  open = {
+    async hello() { return { version: VERSION, empty: !this.one("SELECT 1 FROM users") }; },
+    async join({ invite, username, key, name, device }, request) {
+      const first = !this.one("SELECT 1 FROM users");
+      const from = request.headers.get("CF-Connecting-IP") ?? "-";
+      let row = null;
+      if (!first) {
+        const passed = this.slow(`join:${from}`, 20);
+        row = this.one("SELECT * FROM invites WHERE code=? AND used IS NULL AND expires>?", String(invite ?? "").trim().toUpperCase().replace(/[^A-Z0-9]/g, ""), Date.now());
+        need(row, "That invite isn't valid any more. Ask for a new one", 403);
+        passed();
+      }
+      const user = await this.create({ username, key, name, role: first ? "admin" : "friend" });
+      if (row) {
+        this.run("UPDATE invites SET used=? WHERE code=?", user.id, row.code);
+        this.notify(row.by, "joined", { user: user.id });
+      }
+      this.tell(null, { t: "people" });
+      return { token: await this.session(user.id, device), me: this.self(user) };
+    },
+    async signin({ username, key, device }) {
+      const user = await this.check(username, key);
+      return { token: await this.session(user.id, device), me: this.self(user) };
+    }
+  };
+
+  // ---------- Live ----------
+  async live(request) {
+    need(request.headers.get("Upgrade") === "websocket", "Use a WebSocket", 426);
+    const [, token, device = ""] = (request.headers.get("Sec-WebSocket-Protocol") ?? "").split(",").map((s) => s.trim());
+    const me = await this.who(token);
+    const pair = new WebSocketPair();
+    this.ctx.acceptWebSocket(pair[1], [me.id]);
+    pair[1].serializeAttachment({ user: me.id, s: me.token.slice(0, 16), device: decodeURIComponent(device).slice(0, 60), w: null, at: Date.now() });
+    const everyone = this.sockets().filter((s) => s.ws !== pair[1]);
+    pair[1].send(JSON.stringify({ t: "hello", you: me.id, online: [...this.online()], watching: everyone.filter((s) => s.w && (s.user === me.id || !this.isHidden(s.user))).map(({ user, device: from, w, s }) => ({ user, device: from, w, s })) }));
+    this.tell(null, { t: "online", user: me.id, on: true });
+    return new Response(null, { status: 101, webSocket: pair[0], headers: { "Sec-WebSocket-Protocol": "esky" } });
+  }
+  sockets() { return this.ctx.getWebSockets().map((ws) => ({ ws, ...ws.deserializeAttachment() })); }
+  online() { return new Set(this.sockets().map((s) => s.user)); }
+  isHidden(user) { return Boolean(this.one("SELECT hidden FROM users WHERE id=?", user)?.hidden); }
+  /** Sends to these people, or to everyone. `from` is the session that already knows. */
+  tell(users, message, from = null) {
+    const data = JSON.stringify(message);
+    const go = (skip) => {
+      for (const { ws, user, s } of this.sockets()) if ((!users || users.includes(user)) && s !== skip) try { ws.send(data); } catch { /* it is closing */ }
+    };
+    if (typeof from === "string" && from.length === 64) this.ctx.waitUntil(sha(from).then((h) => go(h.slice(0, 16))));
+    else go(from);
+  }
+  async webSocketMessage(ws, raw) {
+    let m;
+    try { m = JSON.parse(raw); } catch { return; }
+    const at = ws.deserializeAttachment();
+    if (m.t === "watching") {
+      let w = null;
+      if (m.w) try {
+        w = { ...titleOf(m.w), video: String(m.w.video ?? "").slice(0, 120), label: String(m.w.label ?? "").slice(0, 120), time: Number(m.w.time) || 0, duration: Number(m.w.duration) || 0, paused: Boolean(m.w.paused), room: String(m.w.room ?? "").slice(0, 80) || undefined, at: Date.now() };
+      } catch { return; }
+      if (w && Number(m.seconds) > 0) this.log(at.user, w, Math.min(90, Math.round(Number(m.seconds))), Array.isArray(m.genres) ? m.genres.slice(0, 5).map((g) => String(g).slice(0, 30)) : [], Number(m.hour));
+      ws.serializeAttachment({ ...at, w });
+      const note = { t: "watching", user: at.user, device: at.device, s: at.s, w };
+      if (this.isHidden(at.user)) this.tell([at.user], note, at.s);
+      else this.tell(null, note, at.s);
+    } else if (m.t === "react" && typeof m.room === "string" && /^party:/.test(m.room)) {
+      this.tell(this.inRoom(m.room), { t: "react", room: m.room, user: at.user, e: String(m.e ?? "").slice(0, 8) }, at.s);
+    } else if (m.t === "typing" && typeof m.to === "string") {
+      this.tell([m.to], { t: "typing", user: at.user });
+    } else if (m.t === "pause" && typeof m.s === "string") {
+      for (const one of this.sockets()) if (one.user === at.user && one.s === m.s) one.ws.send(JSON.stringify({ t: "pause" }));
+    }
+  }
+  async webSocketClose(ws) {
+    const at = ws.deserializeAttachment();
+    const left = this.sockets().some((s) => s.user === at.user && s.ws !== ws);
+    if (at.w) this.tell(null, { t: "watching", user: at.user, device: at.device, s: at.s, w: null });
+    if (!left) this.tell(null, { t: "online", user: at.user, on: false });
+  }
+  webSocketError(ws) { return this.webSocketClose(ws); }
+  inRoom(room) { return [...new Set(this.sockets().filter((s) => s.w?.room && `party:${s.w.room}` === room).map((s) => s.user))]; }
+  log(user, w, seconds, genres, hour) {
+    const today = day(Date.now());
+    const old = this.one("SELECT seconds,hours FROM watched WHERE user=? AND day=? AND id=?", user, today, w.id);
+    const hours = old ? JSON.parse(old.hours) : {};
+    if (hour >= 0 && hour < 24) hours[hour] = (hours[hour] ?? 0) + seconds;
+    this.run("INSERT OR REPLACE INTO watched VALUES(?,?,?,?,?,?)", user, today, w.id, (old?.seconds ?? 0) + seconds, JSON.stringify({ type: w.type, name: w.name, poster: w.poster, background: w.background, genres }), JSON.stringify(hours));
+  }
+  notify(user, kind, data) {
+    this.run("INSERT INTO notices(user,ts,kind,data) VALUES(?,?,?,?)", user, Date.now(), kind, JSON.stringify(data));
+    this.run("DELETE FROM notices WHERE user=? AND id NOT IN (SELECT id FROM notices WHERE user=? ORDER BY id DESC LIMIT 100)", user, user);
+    this.tell([user], { t: "notice" });
+  }
+  people() { return this.all("SELECT * FROM users ORDER BY created").map((u) => this.person(u)); }
+  friend(id) { const u = this.one("SELECT * FROM users WHERE id=?", String(id ?? "")); need(u, "That person isn't here any more", 404); return u; }
+  dm(a, b) { return `dm:${[a, b].sort().join(":")}`; }
+  mayRead(room, me) { return typeof room === "string" && (/^party:[\w.-]{4,80}$/.test(room) || room.startsWith("dm:") && room.slice(3).split(":").includes(me.id)); }
+  message(r) { return { id: r.id, room: r.room, user: r.user, ts: r.ts, kind: r.kind, body: JSON.parse(r.body) }; }
+  mine(list, me) { const row = this.one("SELECT l.* FROM lists l JOIN list_people p ON p.list=l.id WHERE l.id=? AND p.user=?", String(list ?? ""), me.id); need(row, "That list isn't here any more", 404); return row; }
+  listPeople(list) { return this.all("SELECT user FROM list_people WHERE list=?", list).map((r) => r.user); }
+
+  // ---------- Signed in ----------
+  calls = {
+    me(_, me) { return this.self(me); },
+    save({ name, color, photo, pin, hidden, docs }, me) {
+      if (name !== undefined) this.run("UPDATE users SET name=? WHERE id=?", text(name, 24, "Name"), me.id);
+      if (color !== undefined) this.run("UPDATE users SET color=? WHERE id=?", /^#[0-9a-f]{6}$/i.test(color) ? color : null, me.id);
+      if (photo !== undefined) {
+        need(photo === null || typeof photo === "string" && photo.length < 400000 && PHOTO.test(photo), "That photo can't be used");
+        this.run("UPDATE users SET photo=? WHERE id=?", photo, me.id);
+      }
+      if (pin !== undefined) {
+        need(pin === null || /^[0-9a-f]{32}$/.test(pin?.salt) && KEY.test(pin?.hash), "That PIN can't be used");
+        this.run("UPDATE users SET pin=? WHERE id=?", pin && JSON.stringify({ salt: pin.salt, hash: pin.hash }), me.id);
+      }
+      if (hidden !== undefined) this.run("UPDATE users SET hidden=? WHERE id=?", hidden ? 1 : 0, me.id);
+      for (const [key, value] of Object.entries(docs ?? {})) if (["layout", "settings", "play", "subtitles"].includes(key)) this.put(me.id, key, value);
+      this.run("UPDATE users SET modified=? WHERE id=?", Date.now(), me.id);
+      this.tell([me.id], { t: "sync", what: "me" }, me.token.slice(0, 16));
+      if (name !== undefined || photo !== undefined || color !== undefined) this.tell(null, { t: "people" });
+      return this.self(this.friend(me.id));
+    },
+    async password({ key, next }, me) {
+      await this.check(me.username, key);
+      need(KEY.test(next ?? ""), "Choose a password");
+      const salt = random(16);
+      this.run("UPDATE users SET hash=?, salt=? WHERE id=?", await sha(`${salt}:${next}`), salt, me.id);
+      this.run("DELETE FROM sessions WHERE user=? AND token<>?", me.id, me.token);
+    },
+    devices(_, me) { return { devices: this.all("SELECT token,device,created,seen FROM sessions WHERE user=? ORDER BY seen DESC LIMIT 50", me.id).map((s) => ({ id: s.token.slice(0, 16), device: s.device, created: s.created, seen: s.seen, here: s.token === me.token })) }; },
+    signout({ id }, me) { this.run("DELETE FROM sessions WHERE user=? AND substr(token,1,16)=?", me.id, id ? String(id) : me.token.slice(0, 16)); },
+    people(_, me) {
+      return { people: this.people(), unread: this.all("SELECT m.room, COUNT(*) n FROM messages m LEFT JOIN reads r ON r.room=m.room AND r.user=? WHERE m.room LIKE 'dm:%' AND instr(m.room,?)>0 AND m.user<>? AND m.id>COALESCE(r.last,0) GROUP BY m.room", me.id, me.id, me.id), last: this.all("SELECT * FROM messages WHERE id IN (SELECT MAX(id) FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0 GROUP BY room)", me.id).map((r) => this.message(r)) };
+    },
+    upload({ library, addons, ifEmpty }, me) { if (Array.isArray(addons) && addons.length && !(ifEmpty && this.addonsOf(me.id))) this.put(me.id, "addons", addons.slice(0, 200)); return { saved: this.putLibrary(me.id, library ?? [], me.token.slice(0, 16)) }; },
+
+    // Messages
+    messages({ room, before }, me) {
+      need(this.mayRead(room, me), "You can't read that", 403);
+      return { messages: this.all("SELECT * FROM messages WHERE room=? AND id<? ORDER BY id DESC LIMIT 60", room, Number(before) || Number.MAX_SAFE_INTEGER).reverse().map((r) => this.message(r)) };
+    },
+    send({ to, room, kind, body }, me) {
+      const where = to ? this.dm(me.id, this.friend(to).id) : room;
+      need(this.mayRead(where, me), "You can't write there", 403);
+      need(to || where.startsWith("party:"), "You can't write there", 403);
+      this.slow(`send:${me.id}`, 400);
+      const shapes = {
+        text: () => ({ text: text(body?.text, 2000, "Message") }),
+        gif: () => { const ok = (u) => typeof u === "string" && /^https:\/\/([\w-]+\.)*(giphy\.com|klipy\.com|klipy\.co)\//.test(u) && u.length < 1000; need(ok(body?.url), "That GIF can't be sent"); return { url: body.url, w: Number(body.w) || 200, h: Number(body.h) || 150, from: body.from === "klipy" ? "klipy" : "giphy" }; },
+        title: () => ({ title: titleOf(body?.title), text: typeof body?.text === "string" ? body.text.slice(0, 500) : "" }),
+        ask: () => ({ title: body?.title ? titleOf(body.title) : null, invite: typeof body?.invite === "string" ? body.invite.slice(0, 600) : "", want: body?.want === "join" ? "join" : "together" })
+      };
+      need(Object.hasOwn(shapes, kind), "That can't be sent");
+      const data = JSON.stringify(shapes[kind]());
+      const id = this.one("INSERT INTO messages(room,user,ts,kind,body) VALUES(?,?,?,?,?) RETURNING id", where, me.id, Date.now(), kind, data).id;
+      const sent = this.message(this.one("SELECT * FROM messages WHERE id=?", id));
+      this.run("INSERT OR REPLACE INTO reads VALUES(?,?,?)", me.id, where, id);
+      this.tell(to ? [me.id, to] : this.inRoom(where), { t: "message", message: sent });
+      if (where.startsWith("party:")) this.run("DELETE FROM messages WHERE room LIKE 'party:%' AND ts<?", Date.now() - 2 * 864e5);
+      return sent;
+    },
+    unsend({ id }, me) {
+      const row = this.one("SELECT * FROM messages WHERE id=? AND user=?", Number(id), me.id);
+      need(row, "That message isn't here any more", 404);
+      this.run("DELETE FROM messages WHERE id=?", row.id);
+      this.tell(row.room.startsWith("dm:") ? row.room.slice(3).split(":") : this.inRoom(row.room), { t: "unsent", id: row.id, room: row.room });
+    },
+    read({ room, last }, me) { need(this.mayRead(room, me), "You can't read that", 403); this.run("INSERT OR REPLACE INTO reads VALUES(?,?,?)", me.id, room, Number(last) || 0); },
+    async gifs({ q }, me) {
+      this.slow(`gif:${me.id}`, 300);
+      const giphy = this.config("giphy"), klipy = this.config("klipy");
+      need(giphy || klipy, "GIFs aren't set up yet", 404);
+      const query = String(q ?? "").trim().slice(0, 50);
+      const get = async (url, read) => { try { const r = await fetch(url); return r.ok ? read(await r.json()) : []; } catch { return []; } };
+      const lists = await Promise.all([
+        giphy ? get(`https://api.giphy.com/v1/gifs/${query ? "search" : "trending"}?api_key=${encodeURIComponent(giphy)}&limit=24&rating=pg-13&q=${encodeURIComponent(query)}`, (b) => (b.data ?? []).map((g) => ({ from: "giphy", small: g.images?.fixed_width?.url, url: g.images?.downsized_medium?.url || g.images?.original?.url, w: Number(g.images?.fixed_width?.width), h: Number(g.images?.fixed_width?.height), text: g.title }))) : [],
+        klipy ? get(`https://api.klipy.com/api/v1/${encodeURIComponent(klipy)}/gifs/${query ? "search" : "trending"}?per_page=24&page=1&customer_id=${me.id}&q=${encodeURIComponent(query)}`, (b) => (b.data?.data ?? []).map((g) => { const f = g.file ?? {}; const s = (f.sm ?? f.xs ?? f.md)?.gif ?? {}, m = (f.md ?? f.hd ?? f.sm)?.gif ?? {}; return { from: "klipy", small: s.url, url: m.url, w: s.width, h: s.height, text: g.title }; })) : []
+      ]);
+      const mixed = [];
+      for (let i = 0; i < 24; i += 1) for (const list of lists) if (list[i]?.url && list[i].small) mixed.push(list[i]);
+      return { gifs: mixed, from: [giphy && "GIPHY", klipy && "KLIPY"].filter(Boolean) };
+    },
+
+    // Comments
+    comments({ title }) { return { comments: this.all("SELECT * FROM comments WHERE title=? ORDER BY id DESC LIMIT 200", String(title ?? "")) }; },
+    comment({ title, text: words, spoiler }, me) {
+      this.slow(`comment:${me.id}`, 60);
+      const t = titleOf(title);
+      const row = this.one("INSERT INTO comments(title,user,ts,text,spoiler) VALUES(?,?,?,?,?) RETURNING *", t.id, me.id, Date.now(), text(words, 1000, "Comment"), spoiler ? 1 : 0);
+      for (const { user } of this.all("SELECT DISTINCT user FROM comments WHERE title=? AND user<>?", t.id, me.id)) this.notify(user, "comment", { user: me.id, title: t });
+      this.tell(null, { t: "comment", title: t.id });
+      return row;
+    },
+    uncomment({ id }, me) { const row = this.one("SELECT * FROM comments WHERE id=?", Number(id)); need(row && (row.user === me.id || me.role === "admin"), "You can't delete that", 403); this.run("DELETE FROM comments WHERE id=?", row.id); this.tell(null, { t: "comment", title: row.title }); },
+
+    // Shared lists
+    lists(_, me) {
+      return { lists: this.all("SELECT l.* FROM lists l JOIN list_people p ON p.list=l.id WHERE p.user=? ORDER BY l.created", me.id).map((l) => ({ ...l, people: this.listPeople(l.id), titles: this.all("SELECT * FROM list_titles WHERE list=? ORDER BY ts DESC", l.id).map((t) => ({ ...JSON.parse(t.title), by: t.by, ts: t.ts })) })) };
+    },
+    listNew({ name }, me) { need(this.all("SELECT 1 FROM lists WHERE owner=?", me.id).length < 50, "That's a lot of lists. Delete one first"); const id = random(8); this.run("INSERT INTO lists VALUES(?,?,?,?)", id, text(name, 60, "Name"), me.id, Date.now()); this.run("INSERT INTO list_people VALUES(?,?)", id, me.id); this.tell([me.id], { t: "lists" }); return { id }; },
+    listName({ id, name }, me) { const l = this.mine(id, me); this.run("UPDATE lists SET name=? WHERE id=?", text(name, 60, "Name"), l.id); this.tell(this.listPeople(l.id), { t: "lists" }); },
+    listInvite({ id, user }, me) { const l = this.mine(id, me), who = this.friend(user); this.run("INSERT OR IGNORE INTO list_people VALUES(?,?)", l.id, who.id); this.notify(who.id, "list", { user: me.id, list: l.id, name: l.name }); this.tell(this.listPeople(l.id), { t: "lists" }); },
+    listLeave({ id, user }, me) {
+      const l = this.mine(id, me), who = user ?? me.id;
+      need(who === me.id || l.owner === me.id, "Only who made the list can do that", 403);
+      const people = this.listPeople(l.id);
+      if (who === l.owner) for (const table of ["list_people", "list_titles"]) this.run(`DELETE FROM ${table} WHERE list=?`, l.id);
+      if (who === l.owner) this.run("DELETE FROM lists WHERE id=?", l.id);
+      else this.run("DELETE FROM list_people WHERE list=? AND user=?", l.id, who);
+      this.tell(people, { t: "lists" });
+    },
+    listAdd({ id, title }, me) { const l = this.mine(id, me), t = titleOf(title); need(this.one("SELECT COUNT(*) n FROM list_titles WHERE list=?", l.id).n < 500, "This list is full"); this.run("INSERT OR IGNORE INTO list_titles VALUES(?,?,?,?,?)", l.id, t.id, JSON.stringify(t), me.id, Date.now()); this.tell(this.listPeople(l.id), { t: "lists" }); },
+    listRemove({ id, title }, me) { const l = this.mine(id, me); this.run("DELETE FROM list_titles WHERE list=? AND id=?", l.id, String(title)); this.tell(this.listPeople(l.id), { t: "lists" }); },
+
+    // Movie night
+    polls() { return { polls: this.all("SELECT * FROM polls WHERE created>? ORDER BY created DESC LIMIT 20", Date.now() - 60 * 864e5).map((p) => ({ ...p, options: JSON.parse(p.options), votes: this.all("SELECT user,option FROM votes WHERE poll=?", p.id) })) }; },
+    pollNew({ name, at, options }, me) {
+      need(Array.isArray(options) && options.length > 1 && options.length <= 10, "Pick 2 to 10 titles to vote on");
+      const id = random(8), titles = options.map(titleOf);
+      this.run("INSERT INTO polls(id,by,name,at,options,created) VALUES(?,?,?,?,?,?)", id, me.id, text(name || "Movie night", 60, "Name"), Number(at) || null, JSON.stringify(titles), Date.now());
+      for (const p of this.people()) if (p.id !== me.id) this.notify(p.id, "poll", { user: me.id, poll: id, name: name || "Movie night" });
+      this.tell(null, { t: "polls" });
+      return { id };
+    },
+    vote({ poll, option }, me) {
+      const p = this.one("SELECT * FROM polls WHERE id=?", String(poll));
+      need(p && !p.closed, "That vote is over");
+      need(JSON.parse(p.options).some((t) => t.id === option), "That's not one of the options");
+      this.run("INSERT OR REPLACE INTO votes VALUES(?,?,?)", p.id, me.id, option);
+      this.tell(null, { t: "polls" });
+    },
+    pollEnd({ poll, remove }, me) {
+      const p = this.one("SELECT * FROM polls WHERE id=?", String(poll));
+      need(p && (p.by === me.id || me.role === "admin"), "Only who started the vote can do that", 403);
+      if (remove) { this.run("DELETE FROM votes WHERE poll=?", p.id); this.run("DELETE FROM polls WHERE id=?", p.id); }
+      else {
+        this.run("UPDATE polls SET closed=1 WHERE id=?", p.id);
+        const count = {};
+        for (const v of this.all("SELECT option FROM votes WHERE poll=?", p.id)) count[v.option] = (count[v.option] ?? 0) + 1;
+        const titles = JSON.parse(p.options);
+        const winner = titles.slice().sort((a, b) => (count[b.id] ?? 0) - (count[a.id] ?? 0))[0];
+        for (const one of this.people()) if (one.id !== me.id) this.notify(one.id, "winner", { poll: p.id, name: p.name, title: winner });
+      }
+      this.tell(null, { t: "polls" });
+    },
+
+    // Wrapped
+    wrapped({ year }, me) {
+      const y = /^\d{4}$/.test(String(year)) ? String(year) : String(new Date().getUTCFullYear());
+      const rows = this.all("SELECT day,id,seconds,title,hours FROM watched WHERE user=? AND day LIKE ? ORDER BY day", me.id, `${y}-%`).map((r) => ({ day: r.day, id: r.id, seconds: r.seconds, title: JSON.parse(r.title), hours: JSON.parse(r.hours) }));
+      const others = this.all("SELECT user, SUM(seconds) seconds FROM watched WHERE day LIKE ? GROUP BY user", `${y}-%`);
+      const twins = this.all("SELECT b.user, COUNT(DISTINCT b.id) n FROM watched a JOIN watched b ON a.id=b.id AND b.user<>a.user WHERE a.user=? AND a.day LIKE ? AND b.day LIKE ? GROUP BY b.user ORDER BY n DESC", me.id, `${y}-%`, `${y}-%`);
+      return { year: y, rows, others: others.filter((o) => !this.isHidden(o.user) || o.user === me.id), twins: twins.filter((o) => !this.isHidden(o.user)) };
+    },
+
+    // The bell
+    notices(_, me) { return { notices: this.all("SELECT * FROM notices WHERE user=? ORDER BY id DESC LIMIT 60", me.id).map((n) => ({ ...n, data: JSON.parse(n.data) })) }; },
+    noticesRead(_, me) { this.run("UPDATE notices SET read=1 WHERE user=? AND read=0", me.id); },
+
+    report({ text: words, info }, me) {
+      this.slow(`report:${me.id}`, 10);
+      this.run("INSERT INTO reports(user,ts,text,info) VALUES(?,?,?,?)", me.id, Date.now(), text(words, 2000, "Report"), JSON.stringify(info ?? {}).slice(0, 20000));
+      for (const a of this.all("SELECT id FROM users WHERE role='admin'")) this.notify(a.id, "report", { user: me.id });
+    },
+
+    // Backup of a profile
+    export(_, me) {
+      return { eskyflix: 1, at: Date.now(), me: this.self(me), addons: JSON.parse(this.addonsOf(me.id)?.value ?? "[]"), library: this.all("SELECT data FROM library WHERE user=?", me.id).map((r) => JSON.parse(r.data)), watched: this.all("SELECT day,id,seconds,title,hours FROM watched WHERE user=?", me.id) };
+    },
+    import({ data }, me) {
+      need(data?.eskyflix === 1 && Array.isArray(data.library), "That's not an eskyflix backup");
+      const saved = this.putLibrary(me.id, data.library, null);
+      if (Array.isArray(data.addons) && data.addons.length) this.put(me.id, "addons", data.addons.slice(0, 200));
+      for (const key of ["layout", "settings", "play", "subtitles"]) if (data.me?.docs?.[key]) this.put(me.id, key, data.me.docs[key].value);
+      for (const w of (data.watched ?? []).slice(0, 20000)) if (/^\d{4}-\d\d-\d\d$/.test(w.day) && typeof w.id === "string") this.run("INSERT OR IGNORE INTO watched VALUES(?,?,?,?,?,?)", me.id, w.day, w.id.slice(0, 80), Number(w.seconds) || 0, String(w.title).slice(0, 3000), String(w.hours).slice(0, 1000));
+      this.tell([me.id], { t: "sync", what: "all" });
+      return { saved };
+    },
+
+    invite(_, me) {
+      this.slow(`invite:${me.id}`, 30);
+      this.run("DELETE FROM invites WHERE expires<? AND used IS NULL", Date.now());
+      const one = code();
+      this.run("INSERT INTO invites VALUES(?,?,?,?,NULL)", one, me.id, Date.now(), Date.now() + 7 * 864e5);
+      return { code: one };
+    },
+
+    // The owner
+    async adminCreate({ username, key, name }) { const user = await this.create({ username, key, name }); this.tell(null, { t: "people" }); return this.person(user); },
+    async adminPassword({ user, key }) { const u = this.friend(user); need(KEY.test(key ?? ""), "Choose a password"); const salt = random(16); this.run("UPDATE users SET hash=?, salt=? WHERE id=?", await sha(`${salt}:${key}`), salt, u.id); this.run("DELETE FROM sessions WHERE user=?", u.id); },
+    adminRemove({ user }, me) {
+      const u = this.friend(user);
+      need(u.id !== me.id, "You can't remove yourself");
+      for (const { id } of this.all("SELECT id FROM lists WHERE owner=?", u.id)) { this.run("DELETE FROM list_people WHERE list=?", id); this.run("DELETE FROM list_titles WHERE list=?", id); this.run("DELETE FROM lists WHERE id=?", id); }
+      for (const table of ["sessions", "docs", "library", "reads", "list_people", "comments", "votes", "watched", "notices", "reports"]) this.run(`DELETE FROM ${table} WHERE user=?`, u.id);
+      this.run("DELETE FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0", u.id);
+      this.run("DELETE FROM users WHERE id=?", u.id);
+      for (const s of this.sockets()) if (s.user === u.id) s.ws.close(4001, "Removed");
+      this.tell(null, { t: "people" });
+    },
+    adminConfig({ set }, me) {
+      for (const key of ["giphy", "klipy"]) if (set && key in set) {
+        need(set[key] === null || typeof set[key] === "string" && /^[\w-]{8,200}$/.test(set[key].trim()), "That key doesn't look right");
+        this.run("INSERT OR REPLACE INTO config VALUES(?,?)", key, set[key] ? set[key].trim() : null);
+      }
+      if (set && "addons" in set) this.run("INSERT OR REPLACE INTO config VALUES('addons',?)", set.addons ? this.addonsOf(me.id)?.value ?? null : null);
+      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), addons: this.config("addons") ? JSON.parse(this.config("addons")).map((a) => a.manifest?.name) : null };
+    },
+    adminReports() { return { reports: this.all("SELECT * FROM reports ORDER BY id DESC LIMIT 100") }; },
+    adminReportDone({ id }) { this.run("DELETE FROM reports WHERE id=?", Number(id)); }
+  };
+}
