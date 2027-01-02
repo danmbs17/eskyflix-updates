@@ -3,6 +3,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Room } from "./room.js";
 import { ICON } from "./icon.js";
+import { shelf, pass } from "./shelf.js";
 export { Room };
 
 const VERSION = 1;
@@ -18,6 +19,7 @@ export default {
     const invite = pathname.match(/^\/i\/([A-Z0-9]{8})$/);
     if (invite) return pt ? page("Voc\u00ea foi convidado para o eskyflix", "Abra o eskyflix, escolha <b>Tenho um c\u00f3digo</b> e digite:", invite[1]) : page("You're invited to eskyflix", "Open eskyflix, choose <b>I have a code</b> and type it in:", invite[1]);
     if (pathname === "/icon.png") return new Response(Uint8Array.from(atob(ICON), (c) => c.charCodeAt(0)), { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=604800", ...CORS } });
+    if (pathname === "/cover") return pass(new URL(request.url).searchParams.get("u") ?? "", CORS);
     const calendar = pathname.match(/^\/calendar\/([0-9a-f]{40})\.ics$/);
     if (calendar) return calendarOf(hub(env), calendar[1]);
     const room = pathname.match(/^\/v1\/room\/([0-9a-f]{24})$/);
@@ -131,7 +133,7 @@ function titleOf(t) {
 /** For a night at the movies: a show comes with the episode. */
 const optionOf = (t) => ({ ...titleOf(t), video: typeof t.video === "string" && t.video.length < 120 ? t.video : undefined, label: typeof t.label === "string" ? t.label.slice(0, 120) : undefined });
 /** What can be found, hidden in the app. */
-const EGGS = ["caqui", "film", "infection", "night", "sleepy", "konami", "popcorn", "combo", "search", "khaki", "zidani", "sixseven", "fizz", "game", "critic", "marathon", "still", "polyglot", "house", "premiere", "eight", "record", "insomnia", "hundred", "platinum"];
+const EGGS = ["caqui", "film", "infection", "night", "sleepy", "konami", "popcorn", "combo", "search", "khaki", "zidani", "sixseven", "fizz", "game", "critic", "marathon", "still", "polyglot", "house", "premiere", "eight", "record", "insomnia", "hundred", "platinum", "friday", "credits", "call", "contrary", "last", "world", "archaeo"];
 const CLOSED = "eskyflix is under maintenance";
 
 const OWN_PARTS = ["eskyflix.plugin.js", "glass-layout.plugin.js", "glass-engine.plugin.js"];
@@ -174,6 +176,7 @@ export class Hub extends DurableObject {
       CREATE TABLE IF NOT EXISTS addons(url TEXT PRIMARY KEY, data TEXT NOT NULL, everyone INTEGER, ts INTEGER) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS releases(build INTEGER PRIMARY KEY, version TEXT, app INTEGER, channel TEXT, manifest BLOB, sig BLOB, ts INTEGER, off INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS release_files(build INTEGER, name TEXT, data BLOB, PRIMARY KEY(build,name)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS works(user TEXT, key TEXT, kind TEXT, state TEXT, n INTEGER, fav REAL, star INTEGER, note TEXT, cover TEXT, auto INTEGER DEFAULT 0, data TEXT, added INTEGER, ts INTEGER, PRIMARY KEY(user,key)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS words(key TEXT PRIMARY KEY, value TEXT, ts INTEGER) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
     `);
@@ -181,6 +184,7 @@ export class Hub extends DurableObject {
     for (const column of ["usedAt INTEGER", "note TEXT", "account TEXT", "off INTEGER DEFAULT 0"]) this.grow("invites", column);
     this.grow("sessions", "country TEXT");
     this.grow("users", "calendar TEXT");
+    this.grow("users", "frame TEXT");
     this.grow("polls", "code TEXT");
     // The owner's add-ons used to be handed to new accounts as one list. Now each one is on for everyone, or not.
     const handed = this.config("addons");
@@ -312,7 +316,7 @@ export class Hub extends DurableObject {
     for (const o of this.all("SELECT id FROM users WHERE id<>?", id)) this.strangers(id, o.id);
     return this.one("SELECT * FROM users WHERE id=?", id);
   }
-  person(u) { return { id: u.id, username: u.username, name: u.name, color: u.color, photo: u.photo, role: u.role }; }
+  person(u) { return { id: u.id, username: u.username, name: u.name, color: u.color, photo: u.photo, role: u.role, frame: u.frame ?? "" }; }
   self(u) {
     const docs = Object.fromEntries(this.all("SELECT key,value,modified FROM docs WHERE user=? AND key NOT IN ('addons')", u.id).map((d) => [d.key, { value: JSON.parse(d.value), modified: d.modified }]));
     const standard = u.role === "admin" ? null : this.config("defaults");
@@ -616,10 +620,25 @@ export class Hub extends DurableObject {
     });
   }
 
+  // ---------- Profiles ----------
+  shelf() { return shelf(this.env, { tmdb: this.config("tmdb"), sgdb: this.config("sgdb"), fanart: this.config("fanart") }); }
+  /** An answer from outside is kept, so that the next one who asks has it at once. */
+  async known(key, days, work) {
+    const old = this.kept(key, days);
+    if (old !== null) return JSON.parse(old);
+    return this.once(key, async () => {
+      const got = await work();
+      if (got && (!Array.isArray(got) || got.length)) this.keep(key, JSON.stringify(got));
+      return got;
+    });
+  }
+  work(r) { return { key: r.key, kind: r.kind, state: r.state, n: r.n, fav: r.fav, star: r.star, note: r.note, cover: r.cover, auto: Boolean(r.auto), added: r.added, ts: r.ts, ...JSON.parse(r.data) }; }
+
   // ---------- Signed in ----------
   calls = {
     me(_, me) { return this.self(me); },
-    save({ name, color, photo, pin, hidden, docs }, me) {
+    save({ name, color, photo, pin, hidden, docs, frame }, me) {
+      if (frame !== undefined) this.run("UPDATE users SET frame=? WHERE id=?", typeof frame === "string" && /^[\w-]{1,20}$/.test(frame) ? frame : null, me.id);
       if (name !== undefined) this.run("UPDATE users SET name=? WHERE id=?", text(name, 24, "Name"), me.id);
       if (color !== undefined) this.run("UPDATE users SET color=? WHERE id=?", /^#[0-9a-f]{6}$/i.test(color) ? color : null, me.id);
       if (photo !== undefined) {
@@ -634,7 +653,7 @@ export class Hub extends DurableObject {
       for (const [key, value] of Object.entries(docs ?? {})) if (["layout", "settings", "play", "subtitles", "defaults"].includes(key)) this.put(me.id, key, value);
       this.run("UPDATE users SET modified=? WHERE id=?", Date.now(), me.id);
       this.tell([me.id], { t: "sync", what: "me" }, me.token.slice(0, 16));
-      if (name !== undefined || photo !== undefined || color !== undefined) this.tell(null, { t: "people" });
+      if (name !== undefined || photo !== undefined || color !== undefined || frame !== undefined) this.tell(null, { t: "people" });
       return this.self(this.friend(me.id));
     },
     async password({ key, next }, me) {
@@ -886,6 +905,72 @@ export class Hub extends DurableObject {
       return { words: out };
     },
 
+    // Profiles: who they are, and the films, music, games and books of theirs
+    async profile({ user }, me) {
+      const u = !user || user === me.id ? this.friend(me.id) : this.close(me, user), mine = u.id === me.id;
+      const doc = JSON.parse(this.one("SELECT value FROM docs WHERE user=? AND key='profile'", u.id)?.value ?? "{}");
+      const works = this.all("SELECT * FROM works WHERE user=? ORDER BY ts DESC LIMIT 4000", u.id).filter((w) => mine || !u.hidden || !w.auto).map((w) => this.work(w));
+      const stars = Object.fromEntries(this.all("SELECT title,n FROM stars WHERE user=?", u.id).map((s) => [s.title, s.n]));
+      return { person: this.person(u), since: u.created, about: doc, works, stars, seconds: u.hidden && !mine ? null : this.one("SELECT SUM(seconds) n FROM watched WHERE user=?", u.id).n ?? 0, eggs: this.one("SELECT COUNT(*) n FROM eggs WHERE user=?", u.id).n, of: EGGS.length };
+    },
+    profileSave({ about }, me) {
+      need(about && typeof about === "object", "Nothing to save");
+      const old = JSON.parse(this.one("SELECT value FROM docs WHERE user=? AND key='profile'", me.id)?.value ?? "{}"), line = (v, n) => typeof v === "string" ? v.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, "").trim().slice(0, n) : "";
+      const now = { ...old };
+      if ("bio" in about) now.bio = line(about.bio, 300);
+      if ("pronouns" in about) now.pronouns = line(about.pronouns, 30);
+      if ("line" in about) now.line = line(about.line, 120);
+      if ("color" in about) now.color = /^#[0-9a-f]{6}$/i.test(about.color ?? "") ? about.color : null;
+      if ("sort" in about && about.sort && typeof about.sort === "object") now.sort = Object.fromEntries(Object.entries(about.sort).filter(([k, v]) => ["film", "music", "game", "book"].includes(k) && ["recent", "top", "manual"].includes(v)));
+      this.put(me.id, "profile", now);
+      this.tell(this.circle(me.id), { t: "profile", user: me.id });
+      return { about: now };
+    },
+    /** One or many, and only what is said about them changes. */
+    workPut({ items }, me) {
+      need(Array.isArray(items) && items.length <= 200, "Too many at once");
+      need(this.one("SELECT COUNT(*) n FROM works WHERE user=?", me.id).n + items.length <= 6000, "That's a lot already");
+      const url = (v) => typeof v === "string" && /^https:\/\//.test(v) && v.length < 700 ? v : undefined, str = (v, n) => typeof v === "string" ? v.slice(0, n) : undefined, now = Date.now();
+      for (const w of items) {
+        const key = String(w?.key ?? ""), kind = key.split(":")[0];
+        if (!/^(film|music|game|book):[\w:.-]{1,90}$/.test(key)) continue;
+        const old = this.one("SELECT * FROM works WHERE user=? AND key=?", me.id, key);
+        // What the app put there by itself never changes what the person said.
+        if (w.auto && old && !old.auto) { if (!old.state) this.run("UPDATE works SET state='done' WHERE user=? AND key=?", me.id, key); continue; }
+        const data = { ...old ? JSON.parse(old.data) : {} };
+        for (const [k, v] of Object.entries({ name: str(w.name, 200), by: str(w.by, 160), year: str(w.year, 12), poster: url(w.poster), wide: url(w.wide), type: str(w.type, 12), sort: str(w.sort, 12), lang: str(w.lang, 40), country: str(w.country, 120), preview: url(w.preview), minutes: Number(w.minutes) || undefined, real: typeof w.real === "boolean" ? w.real : undefined, genres: Array.isArray(w.genres) ? w.genres.filter((g) => typeof g === "string").slice(0, 6).map((g) => g.slice(0, 40)) : undefined })) if (v !== undefined) data[k] = v;
+        if (!data.name) continue;
+        const pick = (k, clean) => k in w ? clean(w[k]) : old?.[k] ?? null;
+        this.run("INSERT OR REPLACE INTO works(user,key,kind,state,n,fav,star,note,cover,auto,data,added,ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", me.id, key, kind,
+          pick("state", (v) => ["done", "now", "next", "dropped"].includes(v) ? v : null), pick("n", (v) => { const n = Math.round(Number(v)); return n >= 1 && n <= 10 ? n : null; }),
+          pick("fav", (v) => Number.isFinite(v) ? v : null), pick("star", (v) => Number.isInteger(v) && v >= 0 && v < 12 ? v : null), pick("note", (v) => typeof v === "string" && v.trim() ? v.trim().slice(0, 600) : null),
+          pick("cover", (v) => url(v) ?? (typeof v === "string" && v.length < 160000 && PHOTO.test(v) ? v : null)), w.auto ? 1 : 0, JSON.stringify(data), old?.added ?? now, Number(w.ts) > 0 && w.auto ? Math.min(now, Number(w.ts)) : now);
+      }
+      this.tell(this.circle(me.id), { t: "profile", user: me.id });
+    },
+    workOff({ keys }, me) { for (const k of Array.isArray(keys) ? keys.slice(0, 300) : []) this.run("DELETE FROM works WHERE user=? AND key=?", me.id, String(k)); this.tell(this.circle(me.id), { t: "profile", user: me.id }); },
+    async find({ kind, q }, me) {
+      const words = text(q, 120, "Search"), on = this.shelf();
+      need(Object.hasOwn(on.find, kind), "Not available");
+      this.slow(`find:${me.id}`, 400);
+      return { found: await this.known(`find:${kind}:${this.config("sgdb") && kind === "game" ? "g" : ""}${words.toLowerCase()}`, 7, () => on.find[kind](words)) ?? [] };
+    },
+    async about({ key, name }, me) {
+      const [kind, at, id] = String(key ?? "").split(":"), on = this.shelf();
+      need(Object.hasOwn(on.more, kind) && /^[a-z]{2}$/.test(at) && /^\w{1,40}$/.test(id), "Not available");
+      this.slow(`about:${me.id}`, 400);
+      return { about: await this.known(`about:${key}`, 30, () => on.more[kind](at, id, String(name ?? "").slice(0, 160))) };
+    },
+    async covers({ key, name, by, type }, me) {
+      const [kind, at, id] = String(key ?? "").split(":"), on = this.shelf(), n = String(name ?? "").slice(0, 160), b = String(by ?? "").slice(0, 120);
+      need(Object.hasOwn(on.covers, kind) && /^\w{1,40}$/.test(id ?? at), "Not available");
+      this.slow(`covers:${me.id}`, 200);
+      const with2 = `${this.config("sgdb") ? "g" : ""}${this.config("fanart") ? "f" : ""}${this.config("tmdb") ? "t" : ""}`;
+      const all = await this.known(`covers:${with2}:${key}`, 14, () => kind === "film" ? on.covers.film(at, type) : kind === "music" ? on.covers.music(key, n, b) : kind === "game" ? on.covers.game(at, id, n) : on.covers.book(at, id, n, b));
+      const had = new Set();
+      return { covers: (all ?? []).filter((c) => c?.url && !had.has(c.url) && had.add(c.url)).slice(0, 220) };
+    },
+
     /** Pictures for the front page. */
     async art({ items }, me) {
       need(Array.isArray(items) && items.length <= 20, "Too many at once");
@@ -956,18 +1041,18 @@ export class Hub extends DurableObject {
       this.cut(u.id);
       this.run("DELETE FROM friends WHERE user=? OR other=?", u.id, u.id);
       for (const { id } of this.all("SELECT id FROM lists WHERE owner=?", u.id)) { this.run("DELETE FROM list_people WHERE list=?", id); this.run("DELETE FROM list_titles WHERE list=?", id); this.run("DELETE FROM lists WHERE id=?", id); }
-      for (const table of ["sessions", "docs", "library", "reads", "list_people", "comments", "votes", "going", "eggs", "stars", "scores", "watched", "notices", "reports"]) this.run(`DELETE FROM ${table} WHERE user=?`, u.id);
+      for (const table of ["sessions", "docs", "library", "reads", "list_people", "comments", "votes", "going", "eggs", "stars", "scores", "watched", "notices", "reports", "works"]) this.run(`DELETE FROM ${table} WHERE user=?`, u.id);
       this.run("DELETE FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0", u.id);
       this.run("DELETE FROM users WHERE id=?", u.id);
       for (const s of this.sockets()) if (s.user === u.id) s.ws.close(4001, "Removed");
       this.tell(null, { t: "people" });
     },
     adminConfig({ set }, me) {
-      for (const key of ["giphy", "klipy", "tmdb", "discord"]) if (set && key in set) {
+      for (const key of ["giphy", "klipy", "tmdb", "discord", "sgdb", "fanart"]) if (set && key in set) {
         need(set[key] === null || typeof set[key] === "string" && /^[\w.-]{8,400}$/.test(set[key].trim()), "That key doesn't look right");
         this.run("INSERT OR REPLACE INTO config VALUES(?,?)", key, set[key] ? set[key].trim() : null);
       }
-      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), tmdb: Boolean(this.config("tmdb")), discord: this.config("discord") };
+      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), tmdb: Boolean(this.config("tmdb")), sgdb: Boolean(this.config("sgdb")), fanart: Boolean(this.config("fanart")), discord: this.config("discord") };
     },
     /** The owner's choices are what everybody starts with. Each app keeps what its own person changed. */
     adminDefaults({ values }) {

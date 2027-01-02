@@ -110,7 +110,7 @@ assert.equal((await call("going", { token: ana.token, poll: poll.id, yes: true }
 { const sent = await call("send", { token: dan.token, to: ana.id ?? ana.me?.id ?? ana.user, kind: "scene", body: { title: { id: "tt1", type: "movie", name: "One" }, video: "tt1", from: 61.4, to: 5, still: "javascript:1" } }); assert.equal(sent.body?.from, 61); assert.equal(sent.body.to, 64); assert.equal(sent.body.still, undefined); }
 // Easter eggs
 assert.equal((await call("egg", { token: dan.token, id: "nope" })).status, 404); assert.deepEqual([(await call("egg", { token: dan.token, id: "caqui" })).found, (await call("egg", { token: dan.token, id: "caqui" })).found], [1, 1]);
-{ const e = await call("eggs", { token: ana.token }); assert.equal(e.of, 25); assert.equal(e.mine.length, 0); assert.equal(e.friends.find((f) => f.n)?.n, 1); }
+{ const e = await call("eggs", { token: ana.token }); assert.equal(e.of, 32); assert.equal(e.mine.length, 0); assert.equal(e.friends.find((f) => f.n)?.n, 1); }
 console.log("movie night, scenes and eggs: all good");
 // Stars, scores and pictures
 await call("rate", { token: dan.token, title: "tt1", n: 9 }); await call("score", { token: dan.token, n: 120 }); await call("score", { token: dan.token, n: 40 });
@@ -184,6 +184,25 @@ const plug = { name: "x.plugin.js", title: "X", version: "1", code: "console.log
 assert.equal((await call("adminPluginPush", { ...plug, token: ana.token })).status, 403); await call("adminPluginPush", { ...plug, token: dan.token }); assert.equal((await call("plugins", { token: ana.token })).plugins[0].name, "x.plugin.js"); assert.equal((await call("plugin", { token: ana.token, name: "x.plugin.js" })).code, plug.code);
 await call("adminPluginOff", { token: dan.token, name: "x.plugin.js" }); assert.equal((await call("plugins", { token: ana.token })).plugins.length, 0); ok("only the owner sends plugins");
 assert.equal((await call("adminPluginPush", { ...plug, name: "glass-layout.plugin.js", token: dan.token })).status, 400); ok("no plugin takes the place of the app's own parts");
+
+// Profiles
+if (process.env.FAKE) {
+  const kid = (await call("find", { token: ana.token, kind: "music", q: "kid a" })).found; assert.equal(kid[0].name, "Kid A"); assert.match(kid[0].poster, /1000x1000bb/); assert.ok(kid.some((m) => m.sort === "song" && m.preview));
+  const games = (await call("find", { token: ana.token, kind: "game", q: "portal" })).found; assert.deepEqual(games.map((g) => g.name), ["Portal 2", "Bloodborne"]);
+  const books = (await call("find", { token: ana.token, kind: "book", q: "blood" })).found; assert.equal(books[0].by, "Cormac McCarthy"); assert.ok(books.some((m) => m.sort === "manga" && m.by === "Eiichiro Oda"));
+  const song = (await call("about", { token: ana.token, key: kid[0].key, name: "Kid A" })).about; assert.equal(song.tracks[0].name, "Idioteque");
+  assert.equal((await call("about", { token: ana.token, key: "game:st:620", name: "Portal 2" })).about.text.pt, 'Um jogo "novo"');
+  assert.ok((await call("covers", { token: ana.token, key: kid[0].key, name: "Kid A", by: "Radiohead" })).covers.length >= 4);
+  assert.equal((await call("covers", { token: ana.token, key: "book:ol:OL1W", name: "Blood Meridian", by: "Cormac McCarthy" })).covers.filter((c) => c.from === "Open Library").length, 2);
+  await call("adminConfig", { token: dan.token, set: { sgdb: "abcdefgh12345678" } }); assert.equal((await call("find", { token: ana.token, kind: "game", q: "bloodborne" })).found[0].key, "game:sg:44"); assert.equal((await call("covers", { token: ana.token, key: "game:sg:44", name: "Bloodborne" })).covers.find((c) => c.from === "SteamGridDB").by, "zé");
+  await call("workPut", { token: ana.token, items: [{ ...kid[0], state: "done", n: 9, fav: 1, star: 0 }, { key: "film:tt0111161", kind: "film", name: "Um Sonho de Liberdade", state: "done", auto: true }, { key: "../x", name: "no" }] });
+  let card = await call("profile", { token: ana.token }); assert.equal(card.works.length, 2); assert.equal(card.works.find((w) => w.kind === "music").n, 9);
+  await call("workPut", { token: ana.token, items: [{ key: kid[0].key, cover: "https://e-cdns-images.dzcdn.net/x.jpg" }, { key: kid[0].key, auto: true, name: "Outra" }] }); card = await call("profile", { token: ana.token }); const one = card.works.find((w) => w.kind === "music"); assert.equal(one.cover, "https://e-cdns-images.dzcdn.net/x.jpg"); assert.equal(one.n, 9); assert.equal(one.name, "Kid A");
+  await call("profileSave", { token: ana.token, about: { bio: "oi", color: "#ff0000", sort: { film: "top", x: "y" }, hack: 1 } }); card = await call("profile", { token: dan.token, user: ana.me.id }); assert.deepEqual(card.about, { bio: "oi", color: "#ff0000", sort: { film: "top" } });
+  await call("save", { token: ana.token, frame: "neon" }); assert.equal((await call("me", { token: ana.token })).frame, "neon");
+  await call("workOff", { token: ana.token, keys: ["film:tt0111161"] }); assert.equal((await call("profile", { token: ana.token })).works.length, 1);
+  assert.equal((await fetch(`${B}/cover?u=${encodeURIComponent("https://example.com/a.png")}`)).status, 403); ok("profiles: looking up, covers, keeping, and only from known places");
+}
 
 // The dashboard
 D.ws.send(JSON.stringify({ t: "ping", ms: 42, v: "1.5.0" })); await new Promise((r) => setTimeout(r, 200));
