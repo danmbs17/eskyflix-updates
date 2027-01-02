@@ -131,7 +131,8 @@ function titleOf(t) {
 /** For a night at the movies: a show comes with the episode. */
 const optionOf = (t) => ({ ...titleOf(t), video: typeof t.video === "string" && t.video.length < 120 ? t.video : undefined, label: typeof t.label === "string" ? t.label.slice(0, 120) : undefined });
 /** What can be found, hidden in the app. */
-const EGGS = ["caqui", "film", "infection", "night", "sleepy", "konami", "popcorn", "combo"];
+const EGGS = ["caqui", "film", "infection", "night", "sleepy", "konami", "popcorn", "combo", "search", "khaki", "zidani", "sixseven", "fizz", "game", "critic", "marathon", "still", "polyglot", "house", "premiere", "eight", "record", "insomnia", "hundred", "platinum"];
+const CLOSED = "eskyflix is under maintenance";
 
 const OWN_PARTS = ["eskyflix.plugin.js", "glass-layout.plugin.js", "glass-engine.plugin.js"];
 
@@ -161,6 +162,9 @@ export class Hub extends DurableObject {
       CREATE TABLE IF NOT EXISTS votes(poll TEXT, user TEXT, option TEXT, PRIMARY KEY(poll,user)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS going(poll TEXT, user TEXT, yes INTEGER, seat INTEGER, PRIMARY KEY(poll,user)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS eggs(user TEXT, id TEXT, ts INTEGER, PRIMARY KEY(user,id)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS stars(user TEXT, title TEXT, n INTEGER, ts INTEGER, PRIMARY KEY(user,title)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS stars_title ON stars(title);
+      CREATE TABLE IF NOT EXISTS scores(user TEXT PRIMARY KEY, n INTEGER, ts INTEGER) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS watched(user TEXT, day TEXT, id TEXT, seconds INTEGER, title TEXT, hours TEXT, PRIMARY KEY(user,day,id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, user TEXT, ts INTEGER, kind TEXT, data TEXT, read INTEGER DEFAULT 0);
       CREATE INDEX IF NOT EXISTS notices_user ON notices(user,id);
@@ -200,13 +204,15 @@ export class Hub extends DurableObject {
   all(query, ...args) { return this.sql.exec(query, ...args).toArray(); }
   one(query, ...args) { return this.all(query, ...args)[0] ?? null; }
   run(query, ...args) { this.sql.exec(query, ...args); }
+  /** While the owner keeps it closed, only the owner gets in. */
+  closed() { return this.config("closed") === "1"; }
   config(key) { return this.one("SELECT value FROM config WHERE key=?", key)?.value ?? null; }
 
   async fetch(request) {
     const url = new URL(request.url);
     try {
       if (url.pathname === "/v1/live") return await this.live(request);
-      if (url.pathname === "/v1/status") return json({ ok: true, version: VERSION, people: this.one("SELECT COUNT(*) n FROM users").n, online: this.online().size, now: Date.now() });
+      if (url.pathname === "/v1/status") return json({ ok: true, version: VERSION, people: this.one("SELECT COUNT(*) n FROM users").n, online: this.online().size, closed: this.closed(), now: Date.now() });
       need(request.method === "POST", "Use POST", 405);
       const raw = await request.text();
       need(raw.length < 6e6, "That's too big", 413);
@@ -258,6 +264,7 @@ export class Hub extends DurableObject {
     const hash = await sha(token);
     const row = this.one("SELECT s.token, s.seen, s.device, u.* FROM sessions s JOIN users u ON u.id=s.user WHERE s.token=?", hash);
     need(row, "Sign in again", 401);
+    need(row.role === "admin" || !this.closed(), CLOSED, 503);
     if (Date.now() - row.seen > 36e5) this.run("UPDATE sessions SET seen=? WHERE token=?", Date.now(), hash);
     return row;
   }
@@ -407,9 +414,10 @@ export class Hub extends DurableObject {
 
   // ---------- Before signing in ----------
   open = {
-    async hello() { return { version: VERSION, empty: !this.one("SELECT 1 FROM users"), discord: this.config("discord") }; },
+    async hello() { return { version: VERSION, empty: !this.one("SELECT 1 FROM users"), discord: this.config("discord"), closed: this.closed() }; },
     async join({ invite, username, key, name, device }, request) {
       const first = !this.one("SELECT 1 FROM users");
+      need(first || !this.closed(), CLOSED, 503);
       const from = request.headers.get("CF-Connecting-IP") ?? "-";
       let row = null;
       if (!first) {
@@ -431,6 +439,7 @@ export class Hub extends DurableObject {
     },
     async signin({ username, key, device }, request) {
       const user = await this.check(username, key);
+      need(user.role === "admin" || !this.closed(), CLOSED, 503);
       return { token: await this.session(user.id, device, request), me: this.self(user) };
     }
   };
@@ -561,6 +570,26 @@ export class Hub extends DurableObject {
       if (this.kept(key, 30) === null) this.keep(key, "");
     });
     return this.kept(key, 30);
+  }
+  /** An upright picture of a title without any words on it. */
+  async upright(id, type) {
+    const key = `art:${id}`, old = this.kept(key, 45);
+    if (old !== null) return old;
+    return this.once(key, async () => {
+      const secret = this.config("tmdb"), ask = async (path) => {
+        const u = new URL(`https://api.themoviedb.org/3/${path}`);
+        if (secret.length < 60) u.searchParams.set("api_key", secret);
+        const r = await fetch(u, { headers: secret.length < 60 ? {} : { Authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(8e3) });
+        if (r.status === 404) return {};
+        if (!r.ok) throw new Error(`TMDB ${r.status}`);
+        return r.json();
+      };
+      let number = this.kept(`tmdb:${id}`, 90);
+      if (number === null) { const found = await ask(`find/${id}?external_source=imdb_id`); number = this.keep(`tmdb:${id}`, String((type === "series" ? found.tv_results : found.movie_results)?.[0]?.id ?? "")); }
+      const all = number ? (await ask(`${type === "series" ? "tv" : "movie"}/${number}/images?include_image_language=null`)).posters ?? [] : [];
+      const best = all.filter((p) => !p.iso_639_1 && p.width >= 500 && Math.abs(p.aspect_ratio - .667) < .03).sort((a, b) => b.vote_average * Math.log2(2 + b.vote_count) - a.vote_average * Math.log2(2 + a.vote_count))[0];
+      return this.keep(key, /^\/[\w.-]+$/.test(best?.file_path ?? "") ? best.file_path : "");
+    });
   }
   async translated(en) {
     const key = `pt:${(await sha(en)).slice(0, 32)}`, old = this.kept(key, 3650);
@@ -743,7 +772,25 @@ export class Hub extends DurableObject {
 
     // What is hidden in the app, and who found how much of it
     egg({ id }, me) { need(EGGS.includes(id), "There is no such thing", 404); this.run("INSERT OR IGNORE INTO eggs VALUES(?,?,?)", me.id, id, Date.now()); this.tell(this.circle(me.id), { t: "eggs" }); return { found: this.one("SELECT COUNT(*) n FROM eggs WHERE user=?", me.id).n, of: EGGS.length }; },
-    eggs(_, me) { return { of: EGGS.length, mine: this.all("SELECT id,ts FROM eggs WHERE user=? ORDER BY ts", me.id), friends: this.circle(me.id).filter((u) => u !== me.id).map((u) => ({ user: u, n: this.one("SELECT COUNT(*) n FROM eggs WHERE user=?", u).n })) }; },
+    eggs(_, me) { const near = this.circle(me.id).filter((u) => u !== me.id); return { of: EGGS.length, seconds: this.one("SELECT SUM(seconds) n FROM watched WHERE user=?", me.id).n ?? 0, given: this.one("SELECT COUNT(*) n FROM stars WHERE user=?", me.id).n, mine: this.all("SELECT id,ts FROM eggs WHERE user=? ORDER BY ts", me.id), friends: near.map((u) => { const ids = this.all("SELECT id FROM eggs WHERE user=?", u).map((e) => e.id); return { user: u, n: ids.length, platinum: ids.includes("platinum") }; }) }; },
+    score({ n }, me) { const now = Math.round(Number(n)); need(now > 0 && now < 1e6, "That can't be"); this.slow(`score:${me.id}`, 200); this.run("INSERT INTO scores VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET n=excluded.n, ts=excluded.ts WHERE excluded.n>scores.n", me.id, now, Date.now()); return this.calls.scores.call(this, {}, me); },
+    scores(_, me) { const near = new Set(this.circle(me.id)); near.add(me.id); return { scores: this.all("SELECT user,n FROM scores ORDER BY n DESC LIMIT 200").filter((one) => near.has(one.user)).slice(0, 10) }; },
+
+    // Stars for a title, from one to ten halves. Friends see what they come to together.
+    rate({ title, n }, me) {
+      const id = text(title, 80, "Title"), now = Math.round(Number(n) || 0);
+      need(now >= 0 && now <= 10, "From half a star to five");
+      this.slow(`rate:${me.id}`, 200);
+      if (now) this.run("INSERT OR REPLACE INTO stars VALUES(?,?,?,?)", me.id, id, now, Date.now()); else this.run("DELETE FROM stars WHERE user=? AND title=?", me.id, id);
+      this.tell(this.circle(me.id), { t: "stars", title: id });
+      return { given: this.one("SELECT COUNT(*) n FROM stars WHERE user=?", me.id).n };
+    },
+    rates({ titles }, me) {
+      const near = new Set(this.circle(me.id)), out = {};
+      near.add(me.id);
+      for (const id of (Array.isArray(titles) ? titles : []).slice(0, 60).map(String)) { const all = this.all("SELECT user,n FROM stars WHERE title=? ORDER BY ts DESC", id.slice(0, 80)).filter((one) => near.has(one.user)); if (all.length) out[id] = all; }
+      return { rates: out };
+    },
 
     // Movie night
     polls(_, me) {
@@ -828,6 +875,14 @@ export class Hub extends DurableObject {
       return { words: out };
     },
 
+    /** Pictures for the front page. */
+    async art({ items }, me) {
+      need(Array.isArray(items) && items.length <= 20, "Too many at once");
+      this.slow(`art:${me.id}`, 300);
+      if (!this.config("tmdb")) return { art: null };
+      return { art: await Promise.all(items.map(async (one) => { if (!/^tt\d{5,10}$/.test(one?.id ?? "")) return ""; try { return await this.upright(one.id, one.type === "series" ? "series" : "movie"); } catch (error) { console.warn("art", error.message); return null; } })) };
+    },
+
     // The bell
     notices(_, me) { return { notices: this.all("SELECT * FROM notices WHERE user=? ORDER BY id DESC LIMIT 60", me.id).map((n) => ({ ...n, data: JSON.parse(n.data) })) }; },
     noticesRead(_, me) { this.run("UPDATE notices SET read=1 WHERE user=? AND read=0", me.id); },
@@ -861,7 +916,7 @@ export class Hub extends DurableObject {
       const from = new Map(this.all("SELECT * FROM invites WHERE used IS NOT NULL").map((i) => [i.used, i]));
       const hours = new Map(this.all("SELECT user, SUM(seconds) n FROM watched GROUP BY user").map((r) => [r.user, r.n]));
       const titles = new Map(this.all("SELECT user, COUNT(*) n FROM library GROUP BY user").map((r) => [r.user, r.n]));
-      return {
+      return { closed: this.closed(),
         now: Date.now(),
         people: this.all("SELECT * FROM users ORDER BY created").map((u) => {
           const sessions = this.all("SELECT token,device,created,seen,country FROM sessions WHERE user=? ORDER BY seen DESC LIMIT 20", u.id).map((s) => {
@@ -890,7 +945,7 @@ export class Hub extends DurableObject {
       this.cut(u.id);
       this.run("DELETE FROM friends WHERE user=? OR other=?", u.id, u.id);
       for (const { id } of this.all("SELECT id FROM lists WHERE owner=?", u.id)) { this.run("DELETE FROM list_people WHERE list=?", id); this.run("DELETE FROM list_titles WHERE list=?", id); this.run("DELETE FROM lists WHERE id=?", id); }
-      for (const table of ["sessions", "docs", "library", "reads", "list_people", "comments", "votes", "going", "eggs", "watched", "notices", "reports"]) this.run(`DELETE FROM ${table} WHERE user=?`, u.id);
+      for (const table of ["sessions", "docs", "library", "reads", "list_people", "comments", "votes", "going", "eggs", "stars", "scores", "watched", "notices", "reports"]) this.run(`DELETE FROM ${table} WHERE user=?`, u.id);
       this.run("DELETE FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0", u.id);
       this.run("DELETE FROM users WHERE id=?", u.id);
       for (const s of this.sockets()) if (s.user === u.id) s.ws.close(4001, "Removed");
@@ -971,6 +1026,8 @@ export class Hub extends DurableObject {
       this.run("INSERT OR REPLACE INTO config VALUES('installer',?)", JSON.stringify({ data, sig, about: { version: String(about.version ?? ""), app: Number(about.app) || 0 } }));
       this.tell(null, { t: "update" });
     },
+    /** Off the air and back. Whoever has it open hears of it at once. */
+    adminClosed({ on }) { this.run("INSERT OR REPLACE INTO config VALUES('closed',?)", on ? "1" : "0"); this.tell(null, { t: "closed", on: Boolean(on) }); return { closed: this.closed() }; },
     adminReports() { return { reports: this.all("SELECT * FROM reports ORDER BY id DESC LIMIT 100") }; },
     adminReportDone({ id }) { this.run("DELETE FROM reports WHERE id=?", Number(id)); }
   };

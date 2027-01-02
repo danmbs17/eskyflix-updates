@@ -110,8 +110,14 @@ assert.equal((await call("going", { token: ana.token, poll: poll.id, yes: true }
 { const sent = await call("send", { token: dan.token, to: ana.id ?? ana.me?.id ?? ana.user, kind: "scene", body: { title: { id: "tt1", type: "movie", name: "One" }, video: "tt1", from: 61.4, to: 5, still: "javascript:1" } }); assert.equal(sent.body?.from, 61); assert.equal(sent.body.to, 64); assert.equal(sent.body.still, undefined); }
 // Easter eggs
 assert.equal((await call("egg", { token: dan.token, id: "nope" })).status, 404); assert.deepEqual([(await call("egg", { token: dan.token, id: "caqui" })).found, (await call("egg", { token: dan.token, id: "caqui" })).found], [1, 1]);
-{ const e = await call("eggs", { token: ana.token }); assert.equal(e.of, 8); assert.equal(e.mine.length, 0); assert.equal(e.friends.find((f) => f.n)?.n, 1); }
+{ const e = await call("eggs", { token: ana.token }); assert.equal(e.of, 25); assert.equal(e.mine.length, 0); assert.equal(e.friends.find((f) => f.n)?.n, 1); }
 console.log("movie night, scenes and eggs: all good");
+// Stars, scores and pictures
+await call("rate", { token: dan.token, title: "tt1", n: 9 }); await call("score", { token: dan.token, n: 120 }); await call("score", { token: dan.token, n: 40 });
+console.log("rates", JSON.stringify(await call("rates", { token: ana.token, titles: ["tt1"] })), "scores", JSON.stringify(await call("scores", { token: ana.token })), "art", JSON.stringify(await call("art", { token: ana.token, items: [{ id: "tt1000001", type: "movie" }] })));
+// Maintenance
+console.log("closed", JSON.stringify(await call("adminClosed", { token: ana.token, on: true })).slice(0, 90));
+await call("adminClosed", { token: dan.token, on: true }); assert.equal((await call("me", { token: ana.token })).status, 503); assert.equal((await call("me", { token: dan.token })).status, 200); await call("adminClosed", { token: dan.token, on: false }); assert.equal((await call("me", { token: ana.token })).status, 200); ok("maintenance closes it for everybody but the owner");
 assert.ok((await call("notices", { token: ana.token })).notices.some((x) => x.kind === "winner" && x.data.title.id === "tt1")); ok("movie night: one vote each, the winner is announced");
 const wr = await call("wrapped", { token: dan.token }); assert.equal(wr.rows[0].seconds, 60); ok("Wrapped counts");
 
