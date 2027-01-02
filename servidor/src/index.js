@@ -128,6 +128,11 @@ function titleOf(t) {
   return { id: text(t.id, 80, "Title"), type: text(t.type, 20, "Type"), name: text(t.name, 200, "Name"), poster: url(t.poster), background: url(t.background), year: typeof t.year === "string" ? t.year.slice(0, 20) : undefined };
 }
 
+/** For a night at the movies: a show comes with the episode. */
+const optionOf = (t) => ({ ...titleOf(t), video: typeof t.video === "string" && t.video.length < 120 ? t.video : undefined, label: typeof t.label === "string" ? t.label.slice(0, 120) : undefined });
+/** What can be found, hidden in the app. */
+const EGGS = ["caqui", "film", "infection", "night", "sleepy", "konami", "popcorn", "combo"];
+
 const OWN_PARTS = ["eskyflix.plugin.js", "glass-layout.plugin.js", "glass-engine.plugin.js"];
 
 export class Hub extends DurableObject {
@@ -154,6 +159,8 @@ export class Hub extends DurableObject {
       CREATE INDEX IF NOT EXISTS comments_title ON comments(title,id);
       CREATE TABLE IF NOT EXISTS polls(id TEXT PRIMARY KEY, by TEXT, name TEXT, at INTEGER, options TEXT, closed INTEGER DEFAULT 0, created INTEGER) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS votes(poll TEXT, user TEXT, option TEXT, PRIMARY KEY(poll,user)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS going(poll TEXT, user TEXT, yes INTEGER, seat INTEGER, PRIMARY KEY(poll,user)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS eggs(user TEXT, id TEXT, ts INTEGER, PRIMARY KEY(user,id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS watched(user TEXT, day TEXT, id TEXT, seconds INTEGER, title TEXT, hours TEXT, PRIMARY KEY(user,day,id)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, user TEXT, ts INTEGER, kind TEXT, data TEXT, read INTEGER DEFAULT 0);
       CREATE INDEX IF NOT EXISTS notices_user ON notices(user,id);
@@ -170,6 +177,7 @@ export class Hub extends DurableObject {
     for (const column of ["usedAt INTEGER", "note TEXT", "account TEXT", "off INTEGER DEFAULT 0"]) this.grow("invites", column);
     this.grow("sessions", "country TEXT");
     this.grow("users", "calendar TEXT");
+    this.grow("polls", "code TEXT");
     // The owner's add-ons used to be handed to new accounts as one list. Now each one is on for everyone, or not.
     const handed = this.config("addons");
     if (handed) {
@@ -501,6 +509,7 @@ export class Hub extends DurableObject {
   /** off: 0 wants to be a friend, 1 ended it, 2 never asked. They are friends when both have 0, or no row from before. */
   strangers(a, b) { for (const [x, y] of [[a, b], [b, a]]) this.run("INSERT OR REPLACE INTO friends VALUES(?,?,NULL,0,2)", x, y); }
   apart(a, b) { return Boolean(this.one("SELECT 1 FROM friends WHERE off<>0 AND (user=? AND other=? OR user=? AND other=?)", a, b, b, a)); }
+  winnerOf(titles, votes) { const count = {}; for (const v of votes) count[v.option] = (count[v.option] ?? 0) + 1; return titles.slice().sort((a, b) => (count[b.id] ?? 0) - (count[a.id] ?? 0))[0]; }
   circle(me) {
     const away = new Set(this.all("SELECT user,other FROM friends WHERE off<>0 AND (user=? OR other=?)", me, me).map((r) => r.user === me ? r.other : r.user));
     return this.all("SELECT id FROM users").map((u) => u.id).filter((id) => !away.has(id));
@@ -659,6 +668,7 @@ export class Hub extends DurableObject {
         text: () => ({ text: text(body?.text, 2000, "Message") }),
         gif: () => { const ok = (u) => typeof u === "string" && /^https:\/\/([\w-]+\.)*(giphy\.com|klipy\.com|klipy\.co)\//.test(u) && u.length < 1000; need(ok(body?.url), "That GIF can't be sent"); return { url: body.url, w: Number(body.w) || 200, h: Number(body.h) || 150, from: body.from === "klipy" ? "klipy" : "giphy" }; },
         title: () => ({ title: titleOf(body?.title), text: typeof body?.text === "string" ? body.text.slice(0, 500) : "" }),
+        scene: () => { const at = (v) => Math.max(0, Math.min(2e5, Math.round(Number(v)) || 0)), from = at(body?.from); return { title: titleOf(body?.title), video: text(body?.video, 120, "Scene"), label: typeof body?.label === "string" ? body.label.slice(0, 120) : "", from, to: Math.min(from + 600, Math.max(from + 3, at(body?.to))), text: typeof body?.text === "string" ? body.text.slice(0, 500) : "", still: /^data:image\/jpeg;base64,[A-Za-z0-9+/=]{100,60000}$/.test(body?.still ?? "") ? body.still : undefined }; },
         ask: () => ({ title: body?.title ? titleOf(body.title) : null, invite: typeof body?.invite === "string" ? body.invite.slice(0, 600) : "", want: body?.want === "join" ? "join" : "together" })
       };
       need(Object.hasOwn(shapes, kind), "That can't be sent");
@@ -731,15 +741,36 @@ export class Hub extends DurableObject {
     listAdd({ id, title }, me) { const l = this.mine(id, me), t = titleOf(title); need(this.one("SELECT COUNT(*) n FROM list_titles WHERE list=?", l.id).n < 500, "This list is full"); this.run("INSERT OR IGNORE INTO list_titles VALUES(?,?,?,?,?)", l.id, t.id, JSON.stringify(t), me.id, Date.now()); this.tell(this.listPeople(l.id), { t: "lists" }); },
     listRemove({ id, title }, me) { const l = this.mine(id, me); this.run("DELETE FROM list_titles WHERE list=? AND id=?", l.id, String(title)); this.tell(this.listPeople(l.id), { t: "lists" }); },
 
+    // What is hidden in the app, and who found how much of it
+    egg({ id }, me) { need(EGGS.includes(id), "There is no such thing", 404); this.run("INSERT OR IGNORE INTO eggs VALUES(?,?,?)", me.id, id, Date.now()); this.tell(this.circle(me.id), { t: "eggs" }); return { found: this.one("SELECT COUNT(*) n FROM eggs WHERE user=?", me.id).n, of: EGGS.length }; },
+    eggs(_, me) { return { of: EGGS.length, mine: this.all("SELECT id,ts FROM eggs WHERE user=? ORDER BY ts", me.id), friends: this.circle(me.id).filter((u) => u !== me.id).map((u) => ({ user: u, n: this.one("SELECT COUNT(*) n FROM eggs WHERE user=?", u).n })) }; },
+
     // Movie night
-    polls(_, me) { const near = new Set(this.circle(me.id)); return { polls: this.all("SELECT * FROM polls WHERE created>? ORDER BY created DESC LIMIT 100", Date.now() - 60 * 864e5).filter((p) => near.has(p.by)).slice(0, 20).map((p) => ({ ...p, options: JSON.parse(p.options), votes: this.all("SELECT user,option FROM votes WHERE poll=?", p.id) })) }; },
+    polls(_, me) {
+      const near = new Set(this.circle(me.id)), all = this.all("SELECT * FROM polls WHERE created>? ORDER BY created DESC LIMIT 100", Date.now() - 60 * 864e5).filter((p) => near.has(p.by)).slice(0, 20);
+      // The vote ends by itself when the doors open.
+      for (const p of all) if (!p.closed && p.at && p.at - 6e5 < Date.now()) { this.run("UPDATE polls SET closed=1 WHERE id=?", p.id); p.closed = 1; }
+      return { now: Date.now(), polls: all.map((p) => { const options = JSON.parse(p.options), votes = this.all("SELECT user,option FROM votes WHERE poll=?", p.id); return { ...p, options, votes, winner: p.closed ? this.winnerOf(options, votes).id : null, going: this.all("SELECT user,yes,seat FROM going WHERE poll=?", p.id) }; }) };
+    },
     pollNew({ name, at, options }, me) {
-      need(Array.isArray(options) && options.length > 1 && options.length <= 10, "Pick 2 to 10 titles to vote on");
-      const id = random(8), titles = options.map(titleOf);
-      this.run("INSERT INTO polls(id,by,name,at,options,created) VALUES(?,?,?,?,?,?)", id, me.id, text(name || "Movie night", 60, "Name"), Number(at) || null, JSON.stringify(titles), Date.now());
-      for (const other of this.circle(me.id)) if (other !== me.id) this.notify(other, "poll", { user: me.id, poll: id, name: name || "Movie night" });
+      need(Array.isArray(options) && options.length > 0 && options.length <= 10, "Pick 1 to 10 titles");
+      const when = Number(at) || null, letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      need(options.length > 1 || when, "Choose when it starts");
+      const id = random(8), titles = options.map(optionOf), code = [...crypto.getRandomValues(new Uint8Array(10))].map((b) => letters[b % letters.length]).join("");
+      this.run("INSERT INTO polls(id,by,name,at,options,created,closed,code) VALUES(?,?,?,?,?,?,?,?)", id, me.id, text(name || "Movie night", 60, "Name"), when, JSON.stringify(titles), Date.now(), titles.length === 1 ? 1 : 0, code);
+      if (when) this.run("INSERT INTO going VALUES(?,?,1,1)", id, me.id);
+      for (const other of this.circle(me.id)) if (other !== me.id) this.notify(other, titles.length === 1 ? "session" : "poll", { user: me.id, poll: id, name: name || "Movie night", ...(titles.length === 1 ? { title: titles[0], at: when } : {}) });
       this.tell(null, { t: "polls" });
       return { id };
+    },
+    /** Whether somebody comes. Whoever said so first sits further in front. */
+    going({ poll, yes }, me) {
+      const p = this.one("SELECT * FROM polls WHERE id=?", String(poll));
+      need(p && p.at && new Set(this.circle(me.id)).has(p.by), "That night isn't on any more", 404);
+      const old = this.one("SELECT seat FROM going WHERE poll=? AND user=?", p.id, me.id), seat = old?.seat ?? (this.one("SELECT MAX(seat) n FROM going WHERE poll=?", p.id).n ?? 0) + 1;
+      this.run("INSERT OR REPLACE INTO going VALUES(?,?,?,?)", p.id, me.id, yes ? 1 : 0, seat);
+      this.tell(this.circle(p.by), { t: "polls" });
+      return { seat };
     },
     vote({ poll, option }, me) {
       const p = this.one("SELECT * FROM polls WHERE id=?", String(poll));
@@ -751,13 +782,10 @@ export class Hub extends DurableObject {
     pollEnd({ poll, remove }, me) {
       const p = this.one("SELECT * FROM polls WHERE id=?", String(poll));
       need(p && (p.by === me.id || me.role === "admin"), "Only who started the vote can do that", 403);
-      if (remove) { this.run("DELETE FROM votes WHERE poll=?", p.id); this.run("DELETE FROM polls WHERE id=?", p.id); }
+      if (remove) { this.run("DELETE FROM votes WHERE poll=?", p.id); this.run("DELETE FROM going WHERE poll=?", p.id); this.run("DELETE FROM polls WHERE id=?", p.id); }
       else {
         this.run("UPDATE polls SET closed=1 WHERE id=?", p.id);
-        const count = {};
-        for (const v of this.all("SELECT option FROM votes WHERE poll=?", p.id)) count[v.option] = (count[v.option] ?? 0) + 1;
-        const titles = JSON.parse(p.options);
-        const winner = titles.slice().sort((a, b) => (count[b.id] ?? 0) - (count[a.id] ?? 0))[0];
+        const winner = this.winnerOf(JSON.parse(p.options), this.all("SELECT option FROM votes WHERE poll=?", p.id));
         for (const one of this.circle(p.by)) if (one !== me.id) this.notify(one, "winner", { poll: p.id, name: p.name, title: winner });
       }
       this.tell(null, { t: "polls" });
@@ -862,7 +890,7 @@ export class Hub extends DurableObject {
       this.cut(u.id);
       this.run("DELETE FROM friends WHERE user=? OR other=?", u.id, u.id);
       for (const { id } of this.all("SELECT id FROM lists WHERE owner=?", u.id)) { this.run("DELETE FROM list_people WHERE list=?", id); this.run("DELETE FROM list_titles WHERE list=?", id); this.run("DELETE FROM lists WHERE id=?", id); }
-      for (const table of ["sessions", "docs", "library", "reads", "list_people", "comments", "votes", "watched", "notices", "reports"]) this.run(`DELETE FROM ${table} WHERE user=?`, u.id);
+      for (const table of ["sessions", "docs", "library", "reads", "list_people", "comments", "votes", "going", "eggs", "watched", "notices", "reports"]) this.run(`DELETE FROM ${table} WHERE user=?`, u.id);
       this.run("DELETE FROM messages WHERE room LIKE 'dm:%' AND instr(room,?)>0", u.id);
       this.run("DELETE FROM users WHERE id=?", u.id);
       for (const s of this.sockets()) if (s.user === u.id) s.ws.close(4001, "Removed");

@@ -99,6 +99,19 @@ assert.equal((await call("comments", { token: dan.token, title: "tt1" })).commen
 const poll = await call("pollNew", { token: dan.token, name: "Sexta", options: [{ id: "tt1", type: "movie", name: "One" }, { id: "tt2", type: "movie", name: "Two" }] });
 await call("vote", { token: ana.token, poll: poll.id, option: "tt2" }); await call("vote", { token: ana.token, poll: poll.id, option: "tt1" }); assert.equal((await call("vote", { token: ana.token, poll: poll.id, option: "tt7" })).status, 400);
 assert.equal((await call("polls", { token: dan.token })).polls[0].votes.length, 1); assert.equal((await call("pollEnd", { token: ana.token, poll: poll.id })).status, 403); await call("pollEnd", { token: dan.token, poll: poll.id });
+// A night at the movies: one title is a ticket, and the winner of a vote is one too
+assert.equal((await call("polls", { token: ana.token })).polls[0].winner, "tt1");
+assert.equal((await call("pollNew", { token: dan.token, options: [{ id: "tt3", type: "movie", name: "Three" }] })).status, 400);
+const night = await call("pollNew", { token: dan.token, name: "Estreia", at: Date.now() + 36e5, options: [{ id: "tt3", type: "series", name: "Three", video: "tt3:1:2", label: "S1 E2" }] });
+{ const p = (await call("polls", { token: ana.token })).polls.find((x) => x.id === night.id); assert.equal(p.winner, "tt3"); assert.equal(p.options[0].video, "tt3:1:2"); assert.match(p.code, /^[A-Z0-9]{10}$/); assert.deepEqual(p.going.map((g) => g.yes), [1]); }
+assert.equal((await call("going", { token: ana.token, poll: night.id, yes: true })).seat, 2); assert.equal((await call("going", { token: ana.token, poll: night.id, yes: false })).seat, 2);
+assert.equal((await call("going", { token: ana.token, poll: poll.id, yes: true })).status, 404);
+// Scenes
+{ const sent = await call("send", { token: dan.token, to: ana.id ?? ana.me?.id ?? ana.user, kind: "scene", body: { title: { id: "tt1", type: "movie", name: "One" }, video: "tt1", from: 61.4, to: 5, still: "javascript:1" } }); assert.equal(sent.body?.from, 61); assert.equal(sent.body.to, 64); assert.equal(sent.body.still, undefined); }
+// Easter eggs
+assert.equal((await call("egg", { token: dan.token, id: "nope" })).status, 404); assert.deepEqual([(await call("egg", { token: dan.token, id: "caqui" })).found, (await call("egg", { token: dan.token, id: "caqui" })).found], [1, 1]);
+{ const e = await call("eggs", { token: ana.token }); assert.equal(e.of, 8); assert.equal(e.mine.length, 0); assert.equal(e.friends.find((f) => f.n)?.n, 1); }
+console.log("movie night, scenes and eggs: all good");
 assert.ok((await call("notices", { token: ana.token })).notices.some((x) => x.kind === "winner" && x.data.title.id === "tt1")); ok("movie night: one vote each, the winner is announced");
 const wr = await call("wrapped", { token: dan.token }); assert.equal(wr.rows[0].seconds, 60); ok("Wrapped counts");
 
