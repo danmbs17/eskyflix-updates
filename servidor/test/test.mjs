@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 const B = process.env.SERVER ?? "http://127.0.0.1:8787";
 const key = async (u, p) => { const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(p), "PBKDF2", false, ["deriveBits"]); return Buffer.from(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(`eskyflix:${u}`), iterations: 1000 }, k, 256)).toString("hex"); };
 const call = async (name, body = {}) => { const r = await fetch(`${B}/v1/${name}`, { method: "POST", body: JSON.stringify(body) }); return { status: r.status, ...(await r.json()) }; };
-const core = async (name, body = {}) => (await fetch(`${B}/api/${name}`, { method: "POST", body: JSON.stringify(body) })).json();
+const coreAll = async (name, body = {}) => (await fetch(`${B}/api/${name}`, { method: "POST", body: JSON.stringify(body) })).json();
+const core = async (...a) => { const r = await coreAll(...a); const box = r?.result?.addons ? r.result : r?.addons ? r : null; if (box) box.addons = box.addons.filter((x) => x.manifest?.id !== "flix.esky.subs"); return r; };
 let n = 0;
 const ok = (name) => console.log(`ok ${++n} ${name}`);
 const live = (token) => new Promise((done, fail) => { const ws = new WebSocket(`${B.replace("http", "ws")}/v1/live`, ["esky", token, "Mac"]); const got = []; ws.onmessage = (e) => got.push(JSON.parse(e.data)); ws.onopen = () => done({ ws, got, wait: async (t) => { for (let i = 0; i < 60; i += 1) { const m = got.find((x) => x.t === t); if (m) { got.splice(got.indexOf(m), 1); return m; } await new Promise((r) => setTimeout(r, 50)); } throw new Error(`no ${t}: ${JSON.stringify(got)}`); } }); ws.onerror = fail; });
@@ -202,6 +203,14 @@ if (process.env.FAKE) {
   await call("save", { token: ana.token, frame: "neon" }); assert.equal((await call("me", { token: ana.token })).frame, "neon");
   await call("workOff", { token: ana.token, keys: ["film:tt0111161"] }); assert.equal((await call("profile", { token: ana.token })).works.length, 1);
   assert.equal((await fetch(`${B}/cover?u=${encodeURIComponent("https://example.com/a.png")}`)).status, 403); ok("profiles: looking up, covers, keeping, and only from known places");
+}
+
+if (process.env.FAKE) {
+  await call("adminConfig", { token: dan.token, set: { subdl: "abcdefgh12345678", wyzie: "wyzie-abcdefgh" } });
+  const all2 = await coreAll("addonCollectionGet", { authKey: ana.token }), list = all2.result?.addons ?? all2.addons, mine2 = list.at(-1); assert.equal(mine2.manifest.id, "flix.esky.subs");
+  const at = new URL(mine2.transportUrl).pathname.replace("manifest.json", ""); assert.equal((await (await fetch(`${B}${at}manifest.json`)).json()).resources[0], "subtitles"); assert.equal((await fetch(`${B}/s/${"0".repeat(40)}/manifest.json`)).status, 404);
+  const subs = (await (await fetch(`${B}${at}subtitles/movie/tt0111161/${encodeURIComponent("filename=Film.2020.1080p.BluRay.x264-AAA.mkv&videoSize=1")}.json`)).json()).subtitles; assert.equal(subs[0].lang, "pob"); assert.match(subs[0].id, /^SubDL\|subdl\/22-2/); assert.ok(subs.some((s) => s.id.startsWith("Wyzie")));
+  const text = await (await fetch(B + new URL(subs[0].url).pathname)).text(); assert.match(text, /-->/); assert.match(text, /Ol\u00e1/); ok("more subtitles, the best match first, out of a zip and in the right letters");
 }
 
 // The dashboard

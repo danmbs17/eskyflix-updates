@@ -4,6 +4,7 @@ import { DurableObject } from "cloudflare:workers";
 import { Room } from "./room.js";
 import { ICON } from "./icon.js";
 import { shelf, pass } from "./shelf.js";
+import { subsFrom, unzip, readable, ofEpisode, likeness } from "./subs.js";
 export { Room };
 
 const VERSION = 1;
@@ -19,6 +20,8 @@ export default {
     const invite = pathname.match(/^\/i\/([A-Z0-9]{8})$/);
     if (invite) return pt ? page("Voc\u00ea foi convidado para o eskyflix", "Abra o eskyflix, escolha <b>Tenho um c\u00f3digo</b> e digite:", invite[1]) : page("You're invited to eskyflix", "Open eskyflix, choose <b>I have a code</b> and type it in:", invite[1]);
     if (pathname === "/icon.png") return new Response(Uint8Array.from(atob(ICON), (c) => c.charCodeAt(0)), { headers: { "Content-Type": "image/png", "Cache-Control": "public, max-age=604800", ...CORS } });
+    const sub = pathname.match(/^\/s\/([0-9a-f]{40})\/(.+)$/);
+    if (sub) return subsOf(hub(env), sub[1], decodeURIComponent(sub[2]));
     if (pathname === "/cover") return pass(new URL(request.url).searchParams.get("u") ?? "", CORS);
     const calendar = pathname.match(/^\/calendar\/([0-9a-f]{40})\.ics$/);
     if (calendar) return calendarOf(hub(env), calendar[1]);
@@ -59,6 +62,22 @@ async function appFile(hubs, channel, name) {
   const data = await hubs.released(channel ?? null, name);
   if (!data) return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
   return new Response(data, { headers: { "Content-Type": KINDS[name.split(".").pop()] ?? "application/octet-stream", "Cache-Control": "no-store", ...CORS } });
+}
+
+// ---------- Subtitles, asked for the way the app asks every source ----------
+const SUBS = { id: "flix.esky.subs", version: "1.0.0", name: "eskyflix", description: "Subtitles", resources: ["subtitles"], types: ["movie", "series"], idPrefixes: ["tt"], catalogs: [] };
+async function subsOf(hubs, key, path) {
+  const head = { ...CORS, "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" };
+  if (!await hubs.subsKey(key)) return json({ error: "Not found" }, 404);
+  if (path === "manifest.json") return new Response(JSON.stringify(SUBS), { headers: head });
+  const asked = path.match(/^subtitles\/(movie|series)\/(tt\d{5,10})(?::(\d{1,4}):(\d{1,5}))?(?:\/(.*))?\.json$/);
+  if (asked) {
+    const extra = new URLSearchParams(asked[5] ?? "");
+    return new Response(JSON.stringify({ subtitles: await hubs.subsFor(asked[1], asked[2], asked[3], asked[4], extra.get("filename") ?? "", key) }), { headers: head });
+  }
+  const file = path.match(/^f\/([\w./-]{3,200})\.srt$/);
+  const text = file && await hubs.subsText(file[1]);
+  return text ? new Response(text, { headers: { ...CORS, "Content-Type": "application/x-subrip; charset=utf-8", "Cache-Control": "public, max-age=604800" } }) : json({ error: "Not found" }, 404);
 }
 
 // ---------- The calendar other apps subscribe to ----------
@@ -251,6 +270,49 @@ export class Hub extends DurableObject {
     return this.all("SELECT data FROM library WHERE user=? ORDER BY mtime DESC", u.id).map((r) => JSON.parse(r.data)).filter((i) => i.type === "series" && /^tt\d+$/.test(i._id) && (!i.removed || i.temp)).map((i) => i._id).slice(0, 500);
   }
 
+  // More subtitles than the add-ons have. The address is a secret of this server, and comes with everyone's add-ons.
+  subsSecret() { let key = this.config("subsKey"); if (!key) this.run("INSERT OR REPLACE INTO config VALUES('subsKey',?)", key = random(20)); return key; }
+  subsKey(key) { return key === this.subsSecret(); }
+  subs() { return subsFrom(this.env, { subdl: this.config("subdl"), wyzie: this.config("wyzie") }); }
+  async subsFor(type, imdb, season, episode, filename, key) {
+    const s = season == null ? null : Number(season), e = episode == null ? null : Number(episode), which = `subs:${this.config("subdl") ? "d" : ""}${this.config("wyzie") ? "w" : ""}:${imdb}:${s ?? ""}:${e ?? ""}`;
+    const list = await this.known(which, 2, async () => {
+      let tvdb = null;
+      if (s != null && this.config("tmdb")) try { tvdb = await this.tvdbOf(imdb); } catch { /* without it */ }
+      return this.subs().find(type, imdb, s, e, tvdb);
+    }) ?? [];
+    const seen = new Map(), out = [];
+    for (const one of list.map((x) => ({ ...x, like: likeness(x.name, filename) })).sort((a, b) => b.like - a.like)) {
+      // A handful of each language: the best matches for this very file.
+      if ((seen.get(one.lang) ?? 0) >= 8) continue;
+      seen.set(one.lang, (seen.get(one.lang) ?? 0) + 1);
+      let file = one.file;
+      if (!file) { file = `link/${(await sha(one.link)).slice(0, 24)}`; this.keep(`sublink:${file}`, one.link); }
+      out.push({ id: `${one.from}|${file}`, lang: one.lang, url: `https://${this.config("host") ?? "eskyflix-updates.business-danylom.workers.dev"}/s/${key}/f/${file}.srt` });
+    }
+    return out;
+  }
+  async tvdbOf(imdb) {
+    const old = this.kept(`tvdb:${imdb}`, 120);
+    if (old !== null) return old || null;
+    const secret = this.config("tmdb"), ask = async (path) => { const u = new URL(`https://api.themoviedb.org/3/${path}`); if (secret.length < 60) u.searchParams.set("api_key", secret); return (await fetch(u, { headers: secret.length < 60 ? {} : { Authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(6e3) })).json(); };
+    const number = (await ask(`find/${imdb}?external_source=imdb_id`)).tv_results?.[0]?.id;
+    return this.keep(`tvdb:${imdb}`, String(number ? (await ask(`tv/${number}/external_ids`)).tvdb_id ?? "" : "")) || null;
+  }
+  async subsText(file) {
+    const old = this.kept(`subtext:${file}`, 60);
+    if (old !== null) return old;
+    try {
+      const zip = file.match(/^subdl\/([\w.-]+)(?:\/(\d+)x(\d+))?$/), link = zip ? `https://dl.subdl.com/subtitle/${zip[1]}.zip` : this.kept(`sublink:${file}`, 30);
+      if (!link) return null;
+      let data = await this.subs().text(link);
+      if (data[0] === 0x50 && data[1] === 0x4b) data = (await unzip(data, ofEpisode(zip?.[2] == null ? null : Number(zip[2]), Number(zip?.[3])))).data;
+      const text = readable(data).replace(/^\uFEFF/, "");
+      if (!/-->|^\[Script Info\]|Dialogue:/m.test(text) || text.length > 1.5e6) return null;
+      return this.keep(`subtext:${file}`, text);
+    } catch (error) { console.warn("subtext", error.message); return null; }
+  }
+
   /** A file of the newest version a channel has. Early testers get whatever is newest. */
   latest(channel) { return this.one(`SELECT * FROM releases WHERE off=0 ${channel === "beta" ? "" : "AND channel='stable'"} ORDER BY build DESC LIMIT 1`); }
   released(channel, name) {
@@ -362,7 +424,7 @@ export class Hub extends DurableObject {
       const me = await this.who(authKey);
       const own = this.addonsOf(me.id);
       need(own, "No add-ons yet");
-      return { addons: JSON.parse(own.value), lastModified: new Date(own.modified).toISOString() };
+      return { addons: [...JSON.parse(own.value).filter((a) => a.manifest?.id !== SUBS.id), { transportUrl: `https://${this.config("host") ?? "eskyflix-updates.business-danylom.workers.dev"}/s/${this.subsSecret()}/manifest.json`, manifest: SUBS, flags: { official: true, protected: true } }], lastModified: new Date(own.modified).toISOString() };
     },
     async addonCollectionSet({ authKey, addons, addAddon, removeAddon }) {
       const me = await this.who(authKey);
@@ -370,6 +432,7 @@ export class Hub extends DurableObject {
       if (Array.isArray(addons)) list = addons;
       else if (addAddon) list = [...list.filter((a) => a.transportUrl !== addAddon.transportUrl), addAddon];
       else if (removeAddon) list = list.filter((a) => a.transportUrl !== (removeAddon.transportUrl ?? removeAddon));
+      list = list.filter((a) => a?.manifest?.id !== SUBS.id);
       need(list.length <= 200, "Too many add-ons");
       this.put(me.id, "addons", me.role === "admin" ? list : this.ownOnly(list));
       this.tell([me.id], { t: "sync", what: "addons" }, authKey);
@@ -971,6 +1034,32 @@ export class Hub extends DurableObject {
       return { covers: (all ?? []).filter((c) => c?.url && !had.has(c.url) && had.add(c.url)).slice(0, 220) };
     },
 
+    /** Subtitles out of another language, a stretch of them at a time so that each line knows its neighbours. */
+    async subLines({ name, lines }, me) {
+      need(Array.isArray(lines) && lines.length > 0 && lines.length <= 70 && lines.every((l) => typeof l === "string" && l.length <= 400), "Too many at once");
+      const key = `sub:${(await sha(JSON.stringify(lines))).slice(0, 32)}`, old = this.kept(key, 3650);
+      if (old !== null) return { lines: JSON.parse(old) };
+      this.slow(`subs:${me.id}`, 260);
+      need(this.env.AI && Date.now() >= (this.tired ?? 0), "That's enough translating for today. Try again tomorrow", 429);
+      return { lines: await this.once(key, async () => {
+        const asked = lines.map((l, i) => `${i + 1}| ${l.replace(/\s*\n\s*/g, " / ")}`).join("\n"), out = new Array(lines.length).fill(null);
+        try {
+          const r = await this.env.AI.run("@cf/mistralai/mistral-small-3.1-24b-instruct", { temperature: 0.15, max_tokens: 3600, messages: [
+            { role: "system", content: `You translate film subtitles into natural, spoken Brazilian Portuguese${name ? `, for "${String(name).slice(0, 120)}"` : ""}. Every line starts with its number and a bar. Answer with the same numbers and bars, one line each, nothing else, and never join or skip lines. " / " marks a line break: keep it where it reads well. Keep names, and keep it as short as what people can read.` },
+            { role: "user", content: asked }
+          ] });
+          for (const l of String(r?.response ?? r?.choices?.[0]?.message?.content ?? "").split("\n")) { const m = l.match(/^\s*(\d{1,3})\s*\|\s?(.*)$/); if (m && m[1] >= 1 && m[1] <= lines.length && m[2].trim()) out[m[1] - 1] = m[2].trim().replace(/\s*\/\s*/g, "\n"); }
+        } catch (error) {
+          console.warn("subLines", error.message);
+          if (/4006|neurons|limit|quota/i.test(error.message)) { this.tired = Date.now() + 18e5; need(false, "That's enough translating for today. Try again tomorrow", 429); }
+        }
+        need(out.filter(Boolean).length >= lines.length * .6, "The translation didn't work. Try again", 502);
+        const all = out.map((l, i) => l ?? lines[i]);
+        this.keep(key, JSON.stringify(all));
+        return all;
+      }) };
+    },
+
     /** Pictures for the front page. */
     async art({ items }, me) {
       need(Array.isArray(items) && items.length <= 20, "Too many at once");
@@ -1048,11 +1137,11 @@ export class Hub extends DurableObject {
       this.tell(null, { t: "people" });
     },
     adminConfig({ set }, me) {
-      for (const key of ["giphy", "klipy", "tmdb", "discord", "sgdb", "fanart"]) if (set && key in set) {
+      for (const key of ["giphy", "klipy", "tmdb", "discord", "sgdb", "fanart", "subdl", "wyzie"]) if (set && key in set) {
         need(set[key] === null || typeof set[key] === "string" && /^[\w.-]{8,400}$/.test(set[key].trim()), "That key doesn't look right");
         this.run("INSERT OR REPLACE INTO config VALUES(?,?)", key, set[key] ? set[key].trim() : null);
       }
-      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), tmdb: Boolean(this.config("tmdb")), sgdb: Boolean(this.config("sgdb")), fanart: Boolean(this.config("fanart")), discord: this.config("discord") };
+      return { giphy: Boolean(this.config("giphy")), klipy: Boolean(this.config("klipy")), tmdb: Boolean(this.config("tmdb")), sgdb: Boolean(this.config("sgdb")), fanart: Boolean(this.config("fanart")), subdl: Boolean(this.config("subdl")), wyzie: Boolean(this.config("wyzie")), discord: this.config("discord") };
     },
     /** The owner's choices are what everybody starts with. Each app keeps what its own person changed. */
     adminDefaults({ values }) {
