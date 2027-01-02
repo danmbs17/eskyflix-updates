@@ -215,7 +215,7 @@ export class Hub extends DurableObject {
       if (url.pathname === "/v1/status") return json({ ok: true, version: VERSION, people: this.one("SELECT COUNT(*) n FROM users").n, online: this.online().size, closed: this.closed(), now: Date.now() });
       need(request.method === "POST", "Use POST", 405);
       const raw = await request.text();
-      need(raw.length < 6e6, "That's too big", 413);
+      need(raw.length < (url.pathname === "/v1/adminRelease" ? 2.4e7 : 6e6), "That's too big", 413);
       let body;
       try { body = JSON.parse(raw || "{}"); } catch { need(false, "Not JSON"); }
       if (url.pathname.startsWith("/api/")) {
