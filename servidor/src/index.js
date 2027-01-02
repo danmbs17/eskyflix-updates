@@ -848,6 +848,17 @@ export class Hub extends DurableObject {
       return { year: y, rows, others: others.filter((o) => near.has(o.user) && !this.isHidden(o.user) || o.user === me.id), twins: twins.filter((o) => near.has(o.user) && !this.isHidden(o.user)) };
     },
 
+    /** Takes a title out of what was watched, and hands it back for whoever changes their mind. */
+    forget({ title }, me) {
+      const id = text(title, 80, "Title"), rows = this.all("SELECT day,id,seconds,title,hours FROM watched WHERE user=? AND id=? ORDER BY day DESC LIMIT 400", me.id, id);
+      this.run("DELETE FROM watched WHERE user=? AND id=?", me.id, id);
+      return { rows };
+    },
+    remember({ rows }, me) {
+      need(Array.isArray(rows) && rows.length <= 400, "Too many at once");
+      for (const w of rows) if (/^\d{4}-\d\d-\d\d$/.test(w?.day) && typeof w.id === "string") this.run("INSERT OR IGNORE INTO watched VALUES(?,?,?,?,?,?)", me.id, w.day, w.id.slice(0, 80), Number(w.seconds) || 0, String(w.title).slice(0, 3000), String(w.hours).slice(0, 1000));
+    },
+
     /** The address of this account's calendar. `fresh` makes a new one, and the old one stops working. */
     calendar({ fresh }, me) {
       let key = this.one("SELECT calendar FROM users WHERE id=?", me.id).calendar;
